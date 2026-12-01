@@ -54,6 +54,7 @@ assert(type(plua.set_config) == "function", "Missing function plua.set_config")
 assert(type(plua.get_config) == "function", "Missing function plua.get_config")
 assert(type(plua.status) == "function", "Missing function plua.status")
 assert(type(plua.close) == "function", "Missing function plua.close")
+assert(type(plua.dump) == "function", "Missing function plua.dump")
 print("  -> Passed: libplua module and API functions loaded successfully")
 
 -- 1b. Config API
@@ -253,6 +254,80 @@ assert(file_exists_and_not_empty(mem_alloc), "mem profile missing after C alloc 
 assert(pro_contains(mem_alloc, "plua_c_attr_mem_leaf"),
     "mem profile should attribute C-side alloc samples to Lua plua_c_attr_mem_leaf")
 print("  -> Passed: C API samples recover top Lua frame names")
+
+
+-- 9. dump / rotate without stopping
+print("[Test 9] dump() and rotate...")
+remove_file(cpu_out)
+remove_file("unit_cpu_test.1.pro")
+assert(plua.set_config({ cpu_backend = "count", cpu_hook_count = 20 }) == 0)
+assert(plua.start(0, cpu_out) == 0)
+for i = 1, 20 do cpu_work() end
+assert(plua.dump() == 0)
+assert(file_exists_and_not_empty(cpu_out), "dump() should write a complete profile")
+assert(read_magic(cpu_out) == "PLUA")
+assert(plua.status().cpu_running == true, "dump must not stop CPU profiling")
+for i = 1, 20 do cpu_work() end
+assert(plua.dump({ rotate = true }) == 0)
+assert(file_exists_and_not_empty("unit_cpu_test.1.pro"), "rotate should write unit_cpu_test.1.pro")
+assert(plua.status().cpu_rotate == 1)
+assert(plua.status().cpu_running == true)
+assert(plua.stop() == 0)
+assert(file_exists_and_not_empty(cpu_out))
+remove_file(cpu_out)
+remove_file("unit_cpu_test.1.pro")
+print("  -> Passed: dump/rotate keep sampling and write complete files")
+
+-- 10. ignore_names filter and line-level names
+print("[Test 10] ignore_names + line-level frames...")
+remove_file(cpu_out)
+local cfg = plua.get_config()
+assert(type(cfg.ignore_names) == "table")
+assert(type(cfg.thread_check) == "boolean")
+local names = {}
+for i = 1, #cfg.ignore_names do names[i] = cfg.ignore_names[i] end
+names[#names + 1] = "local 'hidden_hot'"
+names[#names + 1] = "function 'hidden_hot'"
+assert(plua.set_config({ cpu_backend = "count", cpu_hook_count = 10, ignore_names = names }) == 0)
+assert(plua.close() == 0)
+local function visible_hot()
+    local n = 0
+    for i = 1, 20000 do n = n + i end
+    return n
+end
+local function hidden_hot()
+    local n = 0
+    for i = 1, 20000 do n = n + i end
+    return n
+end
+assert(plua.start(0, cpu_out) == 0)
+visible_hot()
+hidden_hot()
+assert(plua.stop() == 0)
+assert(pro_contains(cpu_out, "visible_hot"), "visible_hot should be in the profile")
+assert(not pro_contains(cpu_out, "hidden_hot"), "hidden_hot should be filtered")
+assert(pro_contains(cpu_out, " at "), "frame names should include currentline suffixes")
+remove_file(cpu_out)
+print("  -> Passed: filter API and line-level frame names")
+
+-- 11. memory v2 header
+print("[Test 11] memory v2 metadata...")
+remove_file(mem_alloc)
+remove_file(mem_usage)
+assert(plua.set_config({ mem_rate = 2048 }) == 0)
+assert(plua.start_mem(0, mem_out) == 0)
+holder = {}
+for i = 1, 20000 do holder[i] = { i = i } end
+assert(plua.dump() == 0)
+assert(plua.status().mem_running == true)
+collectgarbage("collect")
+assert(plua.stop_mem() == 0)
+assert(read_magic(mem_alloc) == "PLUA")
+assert(read_magic(mem_usage) == "PLUA")
+remove_file(mem_alloc)
+remove_file(mem_usage)
+print("  -> Passed: memory profiles are v2 and dumpable mid-run")
+
 
 -- Cleanup
 remove_file(cpu_out)

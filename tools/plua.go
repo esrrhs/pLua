@@ -107,7 +107,19 @@ func parseData(data []byte) (*FileData, bool) {
 				backend = binary.LittleEndian.Uint32(data[12:16])
 				intervalMs = binary.LittleEndian.Uint32(data[16:20])
 				hookCount = binary.LittleEndian.Uint32(data[20:24])
-				if kind != 1 || (backend != 1 && backend != 2) || intervalMs == 0 || hookCount == 0 {
+				if intervalMs == 0 || hookCount == 0 {
+					return nil, false
+				}
+				switch kind {
+				case 1: // CPU: 1=SIGPROF, 2=count, 3=Windows process-CPU timer
+					if backend != 1 && backend != 2 && backend != 3 {
+						return nil, false
+					}
+				case 2, 3: // memory alloc_size / usage
+					if backend != 1 {
+						return nil, false
+					}
+				default:
 					return nil, false
 				}
 			}
@@ -332,11 +344,41 @@ func pb(dst []byte, field int, v []byte) []byte {
 	return append(dst, v...)
 }
 
+// parseFrame splits "label at file:line" written by the sampler. Function
+// labels keep linedefined; the suffix carries the sample's currentline.
+func parseFrame(s string) (name, file string, line, startLine int64) {
+	name = s
+	if i := strings.LastIndex(s, " at "); i >= 0 {
+		name = strings.TrimSpace(s[:i])
+		loc := s[i+4:]
+		if c := strings.LastIndex(loc, ":"); c >= 0 {
+			file = loc[:c]
+			fmt.Sscanf(loc[c+1:], "%d", &line)
+		}
+	}
+	if a := strings.Index(name, "function <"); a >= 0 {
+		rest := name[a+len("function <"):]
+		if b := strings.LastIndex(rest, ":"); b >= 0 {
+			end := strings.Index(rest[b+1:], ">")
+			if end >= 0 {
+				fmt.Sscanf(rest[b+1:b+1+end], "%d", &startLine)
+				if file == "" {
+					file = rest[:b]
+				}
+			}
+		}
+	}
+	return
+}
+
 func profileProto(f *FileData) ([]byte, error) {
 	// v0/v1 do not identify CPU vs memory or carry a sampling period. Guessing
 	// from filenames would silently turn bytes/instructions into CPU time.
-	if f.version != 2 || f.kind != 1 {
-		return nil, fmt.Errorf("-proto requires a v2 CPU .pro; legacy/v1 and memory profiles lack CPU metadata (use -flame or -pprof)")
+	if f.version != 2 {
+		return nil, fmt.Errorf("-proto requires a v2 .pro; legacy/v1 profiles lack type/period metadata (use -flame or -pprof)")
+	}
+	if f.kind != 1 && f.kind != 2 && f.kind != 3 {
+		return nil, fmt.Errorf("-proto: unknown v2 kind %d", f.kind)
 	}
 	stringsTable := []string{""}
 	stringsIndex := map[string]uint64{"": 0}
@@ -352,32 +394,73 @@ func profileProto(f *FileData) ([]byte, error) {
 	}
 	valueType := func(name, unit string) []byte { return pv(pv(nil, 1, intern(name)), 2, intern(unit)) }
 	var out []byte
-	out = pb(out, 1, valueType("samples", "count"))
-	if f.backend == 1 {
-		out = pb(out, 1, valueType("cpu", "nanoseconds"))
-		out = pb(out, 11, valueType("cpu", "nanoseconds"))
-		out = pv(out, 12, uint64(f.intervalMs)*1000000)
-	} else if f.backend == 2 {
-		out = pb(out, 11, valueType("instructions", "count"))
-		out = pv(out, 12, uint64(f.hookCount))
-	} else {
-		return nil, fmt.Errorf("unknown CPU backend %d", f.backend)
+	cpuNanos := false
+	memBytes := false
+	switch f.kind {
+	case 1:
+		out = pb(out, 1, valueType("samples", "count"))
+		if f.backend == 1 || f.backend == 3 {
+			cpuNanos = true
+			out = pb(out, 1, valueType("cpu", "nanoseconds"))
+			out = pb(out, 11, valueType("cpu", "nanoseconds"))
+			out = pv(out, 12, uint64(f.intervalMs)*1000000)
+		} else if f.backend == 2 {
+			out = pb(out, 11, valueType("instructions", "count"))
+			out = pv(out, 12, uint64(f.hookCount))
+		} else {
+			return nil, fmt.Errorf("unknown CPU backend %d", f.backend)
+		}
+	case 2:
+		memBytes = true
+		out = pb(out, 1, valueType("alloc_objects", "count"))
+		out = pb(out, 1, valueType("alloc_space", "bytes"))
+		out = pb(out, 11, valueType("space", "bytes"))
+		out = pv(out, 12, uint64(f.intervalMs))
+	case 3:
+		memBytes = true
+		out = pb(out, 1, valueType("inuse_objects", "count"))
+		out = pb(out, 1, valueType("inuse_space", "bytes"))
+		out = pb(out, 11, valueType("space", "bytes"))
+		out = pv(out, 12, uint64(f.intervalMs))
 	}
 	ids := make([]int, 0, len(f.id2str))
 	for id := range f.id2str {
 		ids = append(ids, id)
 	}
 	sort.Ints(ids)
+	type fnKey struct {
+		name, file string
+		start      int64
+	}
+	fnIDs := map[fnKey]uint64{}
+	var nextFn uint64
 	locations := make(map[int]uint64)
 	for i, id := range ids {
 		n := uint64(i + 1)
 		locations[id] = n
-		function := pv(nil, 1, n)
-		function = pv(function, 2, intern(f.id2str[id]))
-		out = pb(out, 5, function)
-		line := pv(nil, 1, n)
+		fname, file, line, start := parseFrame(f.id2str[id])
+		key := fnKey{name: fname, file: file, start: start}
+		fid, ok := fnIDs[key]
+		if !ok {
+			nextFn++
+			fid = nextFn
+			fnIDs[key] = fid
+			function := pv(nil, 1, fid)
+			function = pv(function, 2, intern(fname))
+			if file != "" {
+				function = pv(function, 4, intern(file))
+			}
+			if start > 0 {
+				function = pv(function, 5, uint64(start))
+			}
+			out = pb(out, 5, function)
+		}
+		lineMsg := pv(nil, 1, fid)
+		if line > 0 {
+			lineMsg = pv(lineMsg, 2, uint64(line))
+		}
 		location := pv(nil, 1, n)
-		location = pb(location, 4, line)
+		location = pb(location, 4, lineMsg)
 		out = pb(out, 4, location)
 	}
 	for _, cs := range f.callstack {
@@ -394,18 +477,34 @@ func profileProto(f *FileData) ([]byte, error) {
 			sample = pv(sample, 1, id)
 		}
 		sample = pv(sample, 2, uint64(cs.count))
-		if f.backend == 1 {
+		if cpuNanos {
 			period := uint64(f.intervalMs) * 1000000
 			if uint64(cs.count) > math.MaxInt64/period {
 				return nil, fmt.Errorf("CPU weight overflow")
 			}
 			sample = pv(sample, 2, uint64(cs.count)*period)
+		} else if memBytes {
+			rate := uint64(f.intervalMs)
+			if rate == 0 || uint64(cs.count) > math.MaxInt64/rate {
+				return nil, fmt.Errorf("memory weight overflow")
+			}
+			sample = pv(sample, 2, uint64(cs.count)*rate)
 		}
 		out = pb(out, 2, sample)
 	}
-	comment := "pLua: delivered SIGPROF ticks; estimated CPU time; boundary snapshots, no native unwinding"
-	if f.backend == 2 {
+	comment := "pLua: v2 profile; boundary snapshots, no native unwinding"
+	if f.kind == 1 && (f.backend == 1 || f.backend == 3) {
+		if f.backend == 3 {
+			comment = "pLua: Windows process-CPU timer ticks; estimated CPU time; boundary snapshots, no native unwinding"
+		} else {
+			comment = "pLua: delivered SIGPROF ticks; estimated CPU time; boundary snapshots, no native unwinding"
+		}
+	} else if f.kind == 1 && f.backend == 2 {
 		comment = "pLua: VM instruction sampling only; C time is not measured; samples are not CPU nanoseconds"
+	} else if f.kind == 2 {
+		comment = "pLua: sampled allocations; alloc_space is count times mem_rate (Poisson sampling), not raw malloc bytes"
+	} else if f.kind == 3 {
+		comment = "pLua: sampled in-use allocations; inuse_space is live-sample count times mem_rate"
 	}
 	out = pv(out, 13, intern(comment))
 	for _, s := range stringsTable {

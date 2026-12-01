@@ -9,6 +9,10 @@ on:
 jobs:
   ubuntu:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lua: ["5.2", "5.3", "5.4"]
     steps:
     - uses: actions/checkout@v4
 
@@ -16,12 +20,27 @@ jobs:
       run: |
         sudo apt-get update
         # google-perftools binary package removed on Ubuntu 26.04+; use Go pprof for --dot
-        sudo apt-get install -y lua5.3 liblua5.3-dev graphviz golang-go
+        sudo apt-get install -y lua${{ matrix.lua }} liblua${{ matrix.lua }}-dev graphviz golang-go pkg-config
         go install github.com/google/pprof@latest
         echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
     - name: Configure CMake
-      run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      run: |
+        LUA_INC=""
+        for d in /usr/include/lua${{ matrix.lua }} /usr/include; do
+          if [ -f "$d/lua.h" ] && [ -f "$d/luaconf.h" ]; then
+            LUA_INC="$d"
+            break
+          fi
+        done
+        LUA_LIB="$(pkg-config --libs lua${{ matrix.lua }} 2>/dev/null || true)"
+        if [ -n "$LUA_INC" ] && [ -n "$LUA_LIB" ]; then
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON             -DLUA_INCLUDE_DIR="$LUA_INC" -DLUA_LIBRARIES="$LUA_LIB"
+        elif [ -n "$LUA_INC" ]; then
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON             -DLUA_INCLUDE_DIR="$LUA_INC"
+        else
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        fi
 
     - name: Build
       run: cmake --build build --config Release
@@ -32,10 +51,37 @@ jobs:
     - name: Run Example & Test Visualization Tools
       run: |
         cd test
-        lua test_cpu.lua || lua5.3 test_cpu.lua
-        lua test_mem.lua || lua5.3 test_mem.lua
+        lua test_cpu.lua || lua${{ matrix.lua }} test_cpu.lua
+        lua test_mem.lua || lua${{ matrix.lua }} test_mem.lua
         cd ../tools
         ./show.sh ../test
+
+  ubuntu-asan:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y lua5.4 liblua5.4-dev golang-go pkg-config
+        # Fall back to 5.3 if 5.4 packages are unavailable on this image.
+        if ! dpkg -s liblua5.4-dev >/dev/null 2>&1; then
+          sudo apt-get install -y lua5.3 liblua5.3-dev
+        fi
+
+    - name: Configure CMake (ASan/UBSan)
+      run: |
+        cmake -B build_asan -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON           -DPLUA_SANITIZE=address,undefined
+
+    - name: Build
+      run: cmake --build build_asan -j2
+
+    - name: Run Unit Tests
+      run: |
+        export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:detect_deadlocks=1
+        export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+        ctest --test-dir build_asan --output-on-failure
 
   macos:
     runs-on: macos-latest

@@ -54,9 +54,22 @@ if(GO_EXECUTABLE)
     )
 endif()
 
+# Optional sanitizers (Linux/macOS). Use with Debug, e.g.:
+#   cmake -B build_asan -DCMAKE_BUILD_TYPE=Debug -DPLUA_SANITIZE=address,undefined
+option(PLUA_SANITIZE "Comma-separated sanitizers (address,undefined,thread,...) or OFF" "")
+if(PLUA_SANITIZE AND NOT MSVC)
+    set(_san "${PLUA_SANITIZE}")
+    add_compile_options("-fsanitize=${_san}" -fno-omit-frame-pointer)
+    add_link_options("-fsanitize=${_san}")
+endif()
+
 # Testing
 option(BUILD_TESTING "Build unit tests" ON)
 if(BUILD_TESTING)
     enable_testing()
     add_subdirectory(test)
+endif()
+
+if(GO_EXECUTABLE)
+    install(PROGRAMS ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/plua${CMAKE_EXECUTABLE_SUFFIX} DESTINATION bin)
 endif()

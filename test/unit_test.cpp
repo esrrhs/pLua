@@ -5,9 +5,14 @@
 #include <cstring>
 #include <string>
 #include <iterator>
+#include <thread>
+#include <cstdint>
+#include <vector>
 
 #if !defined(_WIN32)
 #include <unistd.h>
+#include <sys/wait.h>
+#include <signal.h>
 #else
 #include <io.h>
 #endif
@@ -31,6 +36,15 @@ static bool file_exists_and_non_empty(const std::string &path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return false;
     return f.tellg() > 0;
+}
+
+
+static uint32_t read_u32_le(const std::string &path, size_t off) {
+    std::ifstream f(path, std::ios::binary);
+    f.seekg((std::streamoff)off);
+    unsigned char b[4] = {0};
+    f.read((char *)b, 4);
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 
 static void register_plua(lua_State *L) {
@@ -374,6 +388,166 @@ static int run_cattr_tests() {
     return 0;
 }
 
+
+static int run_feature_tests() {
+    std::cout << "[C++ Features] dump/rotate, filter, line info..." << std::endl;
+    lua_State *L = luaL_newstate();
+    ASSERT_TRUE(L != nullptr);
+    luaL_openlibs(L);
+    register_plua(L);
+
+    const char *cpu = "feat_dump_cpu.pro";
+    const char *rot = "feat_dump_cpu.1.pro";
+    std::remove(cpu);
+    std::remove(rot);
+
+    int r = luaL_dostring(L,
+        "local p = require('libplua')\n"
+        "assert(type(p.dump) == 'function')\n"
+        "assert(p.set_config({ cpu_backend = 'count', cpu_hook_count = 20 }) == 0)\n"
+        "local function dump_hot()\n"
+        "  local n = 0\n"
+        "  for i = 1, 20000 do n = n + i end\n"
+        "  return n\n"
+        "end\n"
+        "assert(p.start(0, 'feat_dump_cpu.pro') == 0)\n"
+        "dump_hot()\n"
+        "assert(p.dump() == 0)\n"
+        "assert(p.status().cpu_running == true)\n"
+        "dump_hot()\n"
+        "assert(p.dump({ rotate = true }) == 0)\n"
+        "assert(p.status().cpu_rotate == 1)\n"
+        "dump_hot()\n"
+        "assert(p.stop() == 0)\n"
+    );
+    if (r != 0) std::cerr << lua_tostring(L, -1) << std::endl;
+    ASSERT_TRUE(r == 0);
+    ASSERT_TRUE(file_exists_and_non_empty(cpu));
+    ASSERT_TRUE(file_exists_and_non_empty(rot));
+    ASSERT_TRUE(read_u32_le(cpu, 0) == 0x41554C50);
+    ASSERT_TRUE(read_u32_le(cpu, 4) == 2);
+    ASSERT_TRUE(read_u32_le(cpu, 8) == 1); // kind CPU
+    ASSERT_TRUE(file_contains(cpu, "dump_hot") || file_contains(rot, "dump_hot"));
+    // Line suffix should appear in at least one of the snapshots.
+    ASSERT_TRUE(file_contains(cpu, " at ") || file_contains(rot, " at "));
+    std::remove(cpu);
+    std::remove(rot);
+    std::cout << "  -> dump/rotate + line suffix OK" << std::endl;
+
+    const char *flt = "feat_filter.pro";
+    std::remove(flt);
+    r = luaL_dostring(L,
+        "local p = require('libplua')\n"
+        "local cfg = p.get_config()\n"
+        "assert(type(cfg.ignore_names) == 'table' and #cfg.ignore_names > 0)\n"
+        "local names = {}\n"
+        "for i = 1, #cfg.ignore_names do names[i] = cfg.ignore_names[i] end\n"
+        "names[#names + 1] = \"local 'hidden_hot'\"\n"
+        "names[#names + 1] = \"function 'hidden_hot'\"\n"
+        "assert(p.set_config({ cpu_backend = 'count', cpu_hook_count = 10, ignore_names = names }) == 0)\n"
+        "assert(p.close() == 0)\n"  // new ignore list applies on next start
+        "local function visible_hot() local n=0; for i=1,20000 do n=n+i end end\n"
+        "local function hidden_hot() local n=0; for i=1,20000 do n=n+i end end\n"
+        "assert(p.start(0, 'feat_filter.pro') == 0)\n"
+        "visible_hot(); hidden_hot()\n"
+        "assert(p.stop() == 0)\n"
+    );
+    if (r != 0) std::cerr << lua_tostring(L, -1) << std::endl;
+    ASSERT_TRUE(r == 0);
+    ASSERT_TRUE(file_exists_and_non_empty(flt));
+    ASSERT_TRUE(file_contains(flt, "visible_hot"));
+    ASSERT_TRUE(!file_contains(flt, "hidden_hot"));
+    std::remove(flt);
+    std::cout << "  -> ignore_names filter OK" << std::endl;
+
+    // Memory v2 header
+    const char *ma = "feat_mem_ALLOC_SIZE.pro";
+    const char *mu = "feat_mem_USAGE.pro";
+    std::remove(ma); std::remove(mu);
+    r = luaL_dostring(L,
+        "local p = require('libplua')\n"
+        "assert(p.set_config({ mem_rate = 1024 }) == 0)\n"
+        "assert(p.start_mem(0, 'feat_mem.pro') == 0)\n"
+        "local t = {}\n"
+        "for i = 1, 20000 do t[i] = { i = i, s = tostring(i) } end\n"
+        "assert(p.dump() == 0)\n"
+        "assert(p.status().mem_running == true)\n"
+        "collectgarbage('collect')\n"
+        "assert(p.stop_mem() == 0)\n"
+    );
+    if (r != 0) std::cerr << lua_tostring(L, -1) << std::endl;
+    ASSERT_TRUE(r == 0);
+    ASSERT_TRUE(file_exists_and_non_empty(ma));
+    ASSERT_TRUE(read_u32_le(ma, 0) == 0x41554C50);
+    ASSERT_TRUE(read_u32_le(ma, 4) == 2);
+    ASSERT_TRUE(read_u32_le(ma, 8) == 2); // kind MEM_ALLOC
+    ASSERT_TRUE(read_u32_le(mu, 0) == 0x41554C50);
+    ASSERT_TRUE(read_u32_le(mu, 8) == 3); // kind MEM_USAGE
+    std::remove(ma); std::remove(mu);
+    std::remove("feat_mem.pro");
+    std::cout << "  -> memory v2 header + dump OK" << std::endl;
+
+    lua_close(L);
+
+#if !defined(_WIN32)
+    std::cout << "[C++ Features] fork isolation..." << std::endl;
+    lua_State *Lf = luaL_newstate();
+    ASSERT_TRUE(Lf != nullptr);
+    luaL_openlibs(Lf);
+    register_plua(Lf);
+    const char *pf = "feat_fork_parent.pro";
+    const char *cf = "feat_fork_child.pro";
+    std::remove(pf);
+    std::remove(cf);
+    ASSERT_TRUE(luaL_dostring(Lf,
+        "local p=require('libplua')\n"
+        "assert(p.set_config({ cpu_backend = 'count', cpu_hook_count = 15 }) == 0)\n"
+        "assert(p.start(0, 'feat_fork_parent.pro') == 0)\n"
+    ) == 0);
+    pid_t pid = fork();
+    ASSERT_TRUE(pid >= 0);
+    if (pid == 0) {
+        // Child must not corrupt the parent profile. It may start a new session.
+        int rc = luaL_dostring(Lf,
+            "local p=require('libplua')\n"
+            "local st=p.status()\n"
+            "assert(st.cpu_running == false)\n"
+            "local function child_work() local n=0; for i=1,20000 do n=n+i end end\n"
+            "child_work()\n"
+            "assert(p.start(0, 'feat_fork_child.pro') == 0)\n"
+            "child_work()\n"
+            "assert(p.stop() == 0)\n"
+        );
+        if (rc != 0) {
+            std::cerr << "fork child: " << lua_tostring(Lf, -1) << std::endl;
+            _exit(2);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    ASSERT_TRUE(waitpid(pid, &status, 0) == pid);
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    ASSERT_TRUE(luaL_dostring(Lf,
+        "local function parent_work() local n=0; for i=1,20000 do n=n+i end end\n"
+        "parent_work()\n"
+        "assert(require('libplua').stop() == 0)\n"
+    ) == 0);
+    ASSERT_TRUE(file_exists_and_non_empty(pf));
+    ASSERT_TRUE(read_u32_le(pf, 0) == 0x41554C50);
+    ASSERT_TRUE(file_exists_and_non_empty(cf));
+    ASSERT_TRUE(!file_contains(pf, "child_work"));
+    std::remove(pf);
+    std::remove(cf);
+    lua_close(Lf);
+    std::cout << "  -> fork isolation OK" << std::endl;
+#endif
+
+    std::remove("plua.log");
+    std::cout << "[C++ Features] All feature tests passed!" << std::endl;
+    return 0;
+}
+
+
 int main(int argc, char **argv) {
     bool multistate = false;
     for (int i = 1; i < argc; i++) {
@@ -386,6 +560,8 @@ int main(int argc, char **argv) {
     int rc = run_basic_tests();
     if (rc != 0) return rc;
     rc = run_cattr_tests();
+    if (rc != 0) return rc;
+    rc = run_feature_tests();
     if (rc != 0) return rc;
     return run_multistate_tests();
 }

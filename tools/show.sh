@@ -83,7 +83,7 @@ for PRO_PATH in "${PRO_FILES[@]}"; do
     echo "Processing profile: $PRO_PATH"
 
     # 1. Convert .pro to flamegraph collapsed stacks
-    "$PLUA_BIN" -i "$PRO_PATH" -flame "$BASE_NAME.fl" -pprof "$BASE_NAME.prof"
+    "$PLUA_BIN" -i "$PRO_PATH" -flame "$BASE_NAME.fl" -proto "$BASE_NAME.pb.gz" -pprof "$BASE_NAME.prof" || "$PLUA_BIN" -i "$PRO_PATH" -flame "$BASE_NAME.fl" -pprof "$BASE_NAME.prof"
 
     # 2. Generate Flamegraph SVG
     if [ -n "$FLAMEGRAPH_BIN" ]; then
@@ -94,9 +94,14 @@ for PRO_PATH in "${PRO_FILES[@]}"; do
         fi
     fi
 
-    # 3. Generate call graph (.dot and .png) if pprof is available
+    # 3. Generate call graph (.dot and .png) if pprof is available.
+    # Prefer modern profile.proto; fall back to the legacy symbolized profile.
     if [ -n "$PPROF_BIN" ]; then
-        if "$PPROF_BIN" --dot "$BASE_NAME.prof" > "$BASE_NAME.dot" 2>/dev/null; then
+        PROF_IN="$BASE_NAME.prof"
+        if [ -f "$BASE_NAME.pb.gz" ]; then
+            PROF_IN="$BASE_NAME.pb.gz"
+        fi
+        if "$PPROF_BIN" --dot "$PROF_IN" > "$BASE_NAME.dot" 2>/dev/null; then
             echo "  -> Generated dot file: $BASE_NAME.dot"
             if [ $HAS_DOT -eq 1 ]; then
                 dot -Tpng "$BASE_NAME.dot" -o "$BASE_NAME.png"

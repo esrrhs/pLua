@@ -17,14 +17,17 @@ Similar to `gperftools`, **pLua** profiles CPU hotspots and memory allocations f
 ## Features
 
 - **Easy to use**: A few lines of Lua to start/stop profiling. On **Linux** you can also inject into a running process via [hookso](https://github.com/esrrhs/hookso) without modifying code.
-- **CPU attribution**: POSIX uses `ITIMER_PROF` / `SIGPROF` ticks and safe-context Lua stack snapshots, including CPU-bound C calls. Windows (or forced fallback) samples VM instruction counts, **not C CPU time**. See precision limits below.
+- **CPU attribution**: POSIX uses `ITIMER_PROF` / `SIGPROF` ticks and safe-context Lua stack snapshots, including CPU-bound C calls. Windows uses a process-CPU timer thread with the same “counter + boundary snapshot” model (count-backend fallback if the timer cannot start, or when forced). See precision limits below.
 - **Multi-state**: Each `lua_State` has its own profiler session. You can profile several states in one process. **Multi-state is not multi-OS-thread safe** — keep profiling on one OS thread; see the process-CPU caveat below.
 - **Independent CPU / Memory**: CPU and memory profiling use separate running flags; both can run at the same time on one state.
 - **Configurable rates**: `set_config` / `get_config`, environment variables, and optional rate arguments on `start` / `start_mem`.
 - **Runtime status**: `status()` reports whether CPU/mem are running, sample counts, output paths, backend, and a config snapshot. `close()` tears down the session for the current `lua_State`.
-- **Configurable overhead**: Sampling frequency is tunable; call/return stack snapshots add workload-dependent overhead.
-- **Lua attribution through C**: Safe-boundary snapshots skip C frames (inspired by [vLua](https://github.com/esrrhs/vLua)) and retain the nearest Lua frames (existing source/name/function-definition information). This is **not** a full native C unwind — only Lua call info is recovered.
-- **Intuitive**: Outputs call graphs compatible with `pprof` (`gperftools`) and FlameGraph collapsed stacks / SVGs.
+- **Configurable overhead**: Sampling frequency is tunable; call/return stack snapshots add workload-dependent overhead. A repeatable benchmark lives in [`test/OVERHEAD.md`](test/OVERHEAD.md) (`./bin/overhead_bench`).
+- **Line-level hotspots**: Frame names include `currentline`, and `tools/plua -proto` fills pprof `Location.line` / `Function.filename`.
+- **Mid-run dump / rotate**: `dump()` writes a complete `.pro` without stopping; `dump({ rotate = true })` finalizes a numbered file and starts a fresh period.
+- **Optional filters**: `set_config({ ignore_names = { ... } })` replaces the default pcall/xpcall ignore list.
+- **Lua attribution through C**: Safe-boundary snapshots skip C frames (inspired by [vLua](https://github.com/esrrhs/vLua)) and retain the nearest Lua frames (source/name/current line). This is **not** a full native C unwind — only Lua call info is recovered; see “Not planned” below.
+- **Intuitive**: Outputs call graphs compatible with modern `go tool pprof` (`-proto`, CPU and memory v2) plus FlameGraph collapsed stacks / SVGs.
 
 ---
 
@@ -33,14 +36,14 @@ Similar to `gperftools`, **pLua** profiles CPU hotspots and memory allocations f
 | Platform | Library artifact | CPU backend | hookso injection | Notes |
 |----------|------------------|-------------|------------------|-------|
 | Linux    | `bin/libplua.so` | `SIGPROF` (default) or `LUA_MASKCOUNT` | Supported | Primary platform |
-| macOS    | `bin/libplua.so` (also loadable as `.dylib` via cpath) | `SIGPROF` (default) or count | **Not supported** | Embedding OK |
-| Windows  | `bin/libplua.dll` | `LUA_MASKCOUNT` | **Not supported** | Embedding OK |
+| macOS    | `bin/libplua.dylib` and a `libplua.so` copy for `package.cpath` | `SIGPROF` (default) or count | **Not supported** | Embedding OK |
+| Windows  | `bin/libplua.dll` | process-CPU timer (default) or `LUA_MASKCOUNT` | **Not supported** | Embedding OK |
 
 ### Lua version support
 
-pLua targets **Lua 5.2 / 5.3 / 5.4** (uses `luaL_newlib` / `luaL_checkversion` / `luaL_requiref`).
+pLua targets **Lua 5.2 / 5.3 / 5.4** (uses `luaL_newlib` / `luaL_checkversion` / `luaL_requiref`). CI runs this matrix on Ubuntu, plus ASan/UBSan.
 
-**Lua 5.1 and LuaJIT are not supported** by the current module loader API.
+**Lua 5.1 and LuaJIT are not supported, and are formally wontfix.** The module loader, registry anchors, and integer APIs are 5.2+; LuaJIT’s debug hooks and traces are a different VM. There is no plan to add a 5.1/JIT backend.
 
 ---
 
@@ -81,9 +84,12 @@ cmake --build .
 
 Artifacts land in `bin/`:
 
-- Linux / macOS: `libplua.so`
+- Linux: `libplua.so`
+- macOS: `libplua.dylib` (plus `libplua.so` copied next to it)
 - Windows: `libplua.dll`
 - If Go is available: `plua` profile converter (`tools/plua.go`)
+
+A `plua-scm-1.rockspec` is included for LuaRocks (`luarocks make`). CI can also package `libplua` + `plua` as Actions artifacts (see `.github/workflows/artifacts.yml`); that workflow does **not** publish a GitHub Release.
 
 ---
 
@@ -152,7 +158,11 @@ p.stop()
 # c) Start CPU profiling: lrealstart(L, seconds, path)
 ./hookso call $PID libplua.so lrealstart i=123456 i=0 s="./call.pro"
 
-# d) Stop CPU profiling
+# d) Mid-run snapshot (does not stop sampling)
+./hookso call $PID libplua.so lrealdump i=123456
+#    ./hookso call $PID libplua.so lrealrotate i=123456
+
+# e) Stop CPU profiling
 ./hookso call $PID libplua.so lrealstop i=123456
 ```
 
@@ -198,7 +208,9 @@ Each state keeps an independent session (CPU and/or mem). Stopping one state doe
 -- In host C/C++: create L1, L2, require libplua in each, call start/stop per state.
 ```
 
-**Thread safety:** use one OS thread for all pLua/Lua activity. Sessions and attribution snapshots are not thread-safe. The POSIX timer measures **process** CPU: other CPU-active native threads can contaminate attribution even if Lua access is externally locked. All concurrent SIGPROF sessions must use the same interval; conflicting starts return an error.
+**Thread safety:** use one OS thread for all pLua/Lua activity. Sessions and attribution snapshots are not thread-safe. The default `thread_check` records the first OS thread that uses pLua and fails later API calls from another thread (`status().thread_misuse` is also set if a hook/allocator observes a mismatch). There is no mutex around Lua. The POSIX / Windows timers measure **process** CPU: other CPU-active native threads can contaminate attribution even if Lua access is externally locked. All concurrent tick-timer sessions must use the same interval; conflicting starts return an error.
+
+**After `fork` (Linux/macOS):** the child inherits hooks and profile FDs but not `ITIMER_PROF`. pLua registers `pthread_atfork` to close inherited profile FDs and isolate inherited sessions so the child cannot write the parent’s files. The child may start a new session. This is residual correctness, not hookso parent-injection.
 
 ---
 
@@ -230,13 +242,33 @@ local st = p.status()
 -- st.cpu_running / st.mem_running  (boolean)
 -- st.cpu_samples / st.mem_samples  (number, samples collected so far)
 -- st.cpu_output / st.mem_output    (path or nil)
--- st.cpu_backend                   ("sigprof" or "count")
+-- st.cpu_backend                   ("sigprof", "timer", or "count")
+-- st.cpu_rotate / st.mem_rotate    (number of finalized rotated files)
+-- st.thread_misuse                 (boolean; another OS thread touched pLua)
 -- st.config                        (same shape as get_config())
 
 p.close()  -- stop cpu+mem if needed and free the session for this state
+
+-- Write a complete .pro without stopping. rotate=true finalizes path.N.pro
+-- (and mem.N_ALLOC_SIZE.pro / mem.N_USAGE.pro) then starts a new period.
+p.dump()
+p.dump({ rotate = true })
+-- st.cpu_rotate / st.mem_rotate count finalized rotated files
 ```
 
-On start failure, `start` / `start_mem` return `-1` plus an error string as the second result (e.g. already running, missing path).
+On start failure, `start` / `start_mem` return `-1` plus an error string as the second result (e.g. already running, missing path, wrong OS thread). Exported C helpers `lrealdump` / `lrealrotate` are the hookso equivalents.
+
+`set_config` / `get_config` also accept:
+
+```lua
+p.set_config({
+  ignore_names = { "function 'pcall'", "function 'xpcall'" }, -- replaces the default list
+  thread_check = true,   -- default; set false to disable the owner-thread check
+  cpu_backend = "timer"  -- alias of "sigprof"; Windows default is the process-CPU timer
+})
+```
+
+The ignore list is applied at the next `start` / `start_mem` (close or a fresh session first if you change it mid-process). Matching is on the function label (`function 'pcall'`), not the line suffix.
 
 ---
 
@@ -263,15 +295,22 @@ Environment variables (read once at first use of start / config APIs):
 | `PLUA_CPU_INTERVAL_MS` | POSIX timer interval (ms) | `10` |
 | `PLUA_CPU_HOOK_COUNT` | `LUA_MASKCOUNT` instructions per sample | `1000` |
 | `PLUA_MEM_RATE` | Memory sampling period (bytes) | `524288` |
-| `PLUA_CPU_BACKEND` | `sigprof` or `count` / `maskcount` | `sigprof` on POSIX, always `count` on Windows |
+| `PLUA_CPU_BACKEND` | `sigprof` / `timer` or `count` / `maskcount` | `sigprof` on POSIX, `timer` on Windows |
+| `PLUA_THREAD_CHECK` | `0` / `off` / `false` disables the owner-thread check | enabled |
 
 ---
 
-## `.pro` file format (CPU v2, memory v1)
+## `.pro` file format (CPU and memory v2)
 
-All integers in the existing little-endian format are 32-bit. CPU v2 starts with six `uint32` words: magic `0x41554C50` (`PLUA`), version `2`, kind `1` (CPU), backend `1` (SIGPROF) / `2` (count), interval in ms, and nominal VM hook instruction step. This metadata prevents guessing CPU units from filenames. Memory output remains v1 (magic + version `1`); v0 has no header.
+All integers in the existing little-endian format are 32-bit. v2 starts with six `uint32` words: magic `0x41554C50` (`PLUA`), version `2`, kind, backend, period, and hook step. This metadata prevents guessing units from filenames.
 
-The payload is unchanged: records contain count/weight, depth and 64 root-first frame IDs; the trailing string table contains `(name bytes, byte length, ID)` entries followed by entry count. Empty CPU profiles have a valid trailing table. SIGPROF weights count delivered ticks, count weights count hook samples, and memory weights are sampled allocation bytes / estimated live bytes. `tools/plua` reads v0/v1/v2, rejects unknown versions and malformed/truncated records. Old converters must be updated to read v2.
+| kind | meaning | backend | period field | hook step |
+|------|---------|---------|--------------|-----------|
+| `1` | CPU | `1` SIGPROF, `2` count, `3` Windows process-CPU timer | interval ms | `cpu_hook_count` |
+| `2` | memory `*_ALLOC_SIZE` | `1` allocator | `mem_rate` (bytes) | `1` |
+| `3` | memory `*_USAGE` | `1` allocator | `mem_rate` (bytes) | `1` |
+
+Legacy v1 is magic + version `1` only; v0 has no header. The payload is unchanged: records contain count/weight, depth and 64 root-first frame IDs; the trailing string table contains `(name bytes, byte length, ID)` entries followed by entry count. Frame names include a ` at source:currentline` suffix for line-level attribution. Empty profiles have a valid trailing table. SIGPROF / Windows-timer weights count delivered ticks, count weights count hook samples, and memory weights are sampled allocation *counts* (estimated bytes ≈ count × `mem_rate`, Poisson sampling). `tools/plua` reads v0/v1/v2, rejects unknown versions and malformed/truncated records. Old converters must be updated to read v2.
 
 ---
 
@@ -288,18 +327,20 @@ Go converter (built to `bin/plua` when Go is available):
 # Legacy gperftools symbolized profile (-pprof remains unchanged)
 ./bin/plua -i call.pro -pprof call.prof
 
-# Modern gzip profile.proto (CPU v2 only, no third-party Go dependencies)
+# Modern gzip profile.proto (v2 CPU and memory, no third-party Go dependencies)
 ./bin/plua -i call.pro -proto call.pb.gz
+./bin/plua -i mem_ALLOC_SIZE.pro -proto mem_alloc.pb.gz
 go tool pprof -top call.pb.gz
 go tool pprof -sample_index=samples -top call.pb.gz
+go tool pprof -top mem_alloc.pb.gz
 
 # Multiple outputs
 ./bin/plua -i call.pro -flame call.fl -proto call.pb.gz -pprof call.prof
 ```
 
-`-collapsed` is an alias for `-flame`. `-proto` emits leaf-first stacks with valid function/location IDs and string-table index 0 empty. SIGPROF exports `samples/count` plus estimated `cpu/nanoseconds`, a CPU period, and count × interval weights. Count backend exports only `samples/count`, with nominal `instructions/count` period—never fabricated CPU nanoseconds. Simultaneous memory profiling can shorten some count-hook intervals. No timestamps/duration are invented.
+`-collapsed` is an alias for `-flame`. `-proto` emits leaf-first stacks with valid function/location IDs, string-table index 0 empty, and pprof line information parsed from ` at file:line`. SIGPROF and the Windows timer export `samples/count` plus estimated `cpu/nanoseconds`, a CPU period, and count × interval weights. Count backend exports only `samples/count`, with nominal `instructions/count` period—never fabricated CPU nanoseconds. Memory v2 exports `alloc_objects`/`alloc_space` or `inuse_objects`/`inuse_space`, with space = count × `mem_rate`. Simultaneous memory profiling can shorten some count-hook intervals. No timestamps/duration are invented.
 
-`-proto` deliberately rejects memory and legacy/v1 files: those lack reliable type/backend/period metadata. Keep using `-flame` / legacy `-pprof` for these; memory values must be interpreted as bytes, not CPU samples/time. Existing `show.sh` continues to use legacy output.
+`-proto` still rejects legacy/v1 files (no type/period metadata). `show.sh` writes both `-proto` (`.pb.gz`) and legacy `-pprof`, and prefers the proto file for graphs when `pprof` is available.
 
 ### Precision and converter tests
 
@@ -310,6 +351,8 @@ ctest --test-dir build --output-on-failure
 (cd tools && go test ./... -v)
 # Optional statistical experiment; NOT a timing threshold in CI:
 ./bin/precision_test --experiment
+# Repeatable overhead numbers (see test/OVERHEAD.md):
+./bin/overhead_bench
 ```
 
 The deterministic suite injects delivered SIGPROF ticks and checks exact weights/leaf attribution: long C-boundary batches, C→Lua callbacks, pending-stop drain, erased tail callers, repeated coroutine resume, global close/restart and independent states. Windows runs count-backend checks only. Converter tests check metadata, units, stack order, IDs, truncation/malformed input, legacy/flame output, and invoke real `go tool pprof -top` on generated CPU/count fixtures. The optional experiment burns 600ms of C CPU and reports nominal 60-tick bias without flaky statistical assertions.
@@ -340,6 +383,14 @@ Outputs per `.pro`: `.fl` (collapsed), `.svg` (flamegraph), `.prof` (pprof), and
 ### Memory Allocation Graph
 
 ![mem_ALLOC_SIZE](test/mem_ALLOC_SIZE.png)
+
+---
+
+## Not planned (wontfix)
+
+**Lua 5.1 / LuaJIT.** pLua is built around Lua 5.2+ public APIs (`luaL_newlib`, `luaL_checkversion`, `luaL_requiref`, 5.2 integer and registry behavior). LuaJIT’s tracing JIT and debug hooks are a different VM; a faithful backend would be a separate project. The build rejects 5.1/JIT at compile time (`#error`).
+
+**Full native C unwind.** Issue #9 was closed on this basis. The signal / timer callback only increments a lock-free counter: walking DWARF / Win64 unwind tables, allocating, or taking locks there is not signal-safe. The public Lua debug API only exposes C frames as `[C]` without instruction pointers. pLua therefore attributes long C calls to the Lua caller via boundary snapshots and documents the remaining limits (stale snapshots, coalesced signals, unenrolled coroutines, other native threads).
 
 ---
 

@@ -20,3 +20,9 @@ if(GO_EXECUTABLE)
     add_test(NAME ConverterGoTest COMMAND ${GO_EXECUTABLE} test ./...
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/tools)
 endif()
+
+add_executable(overhead_bench overhead_bench.cpp)
+target_include_directories(overhead_bench PRIVATE ${LUA_INCLUDE_DIR})
+target_link_libraries(overhead_bench PRIVATE plua ${LUA_LIBRARIES} ${CMAKE_DL_LIBS})
+# Runnable locally and in CI without pass/fail thresholds (prints a table).
+add_test(NAME OverheadBenchSmoke COMMAND overhead_bench 1)

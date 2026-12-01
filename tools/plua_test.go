@@ -13,6 +13,10 @@ import (
 )
 
 func fixture(version, backend uint32) []byte {
+	return fixtureKind(version, 1, backend, "root", "hot_leaf", 10, 1000)
+}
+
+func fixtureKind(version, kind, backend uint32, root, leaf string, interval, hook uint32) []byte {
 	var b bytes.Buffer
 	put := func(v uint32) {
 		if err := binary.Write(&b, binary.LittleEndian, v); err != nil {
@@ -24,10 +28,10 @@ func fixture(version, backend uint32) []byte {
 		put(version)
 	}
 	if version == 2 {
-		put(1)
+		put(kind)
 		put(backend)
-		put(10)
-		put(1000)
+		put(interval)
+		put(hook)
 	}
 	put(7)
 	put(2)
@@ -43,7 +47,7 @@ func fixture(version, backend uint32) []byte {
 	for _, e := range []struct {
 		id   uint32
 		name string
-	}{{10, "root"}, {20, "hot_leaf"}} {
+	}{{10, root}, {20, leaf}} {
 		b.WriteString(e.name)
 		put(uint32(len(e.name)))
 		put(e.id)
@@ -196,8 +200,8 @@ func TestParsingAndErrors(t *testing.T) {
 		cases[name] = d
 	}
 	mutation("version", 4, 99)
-	mutation("kind", 8, 2)
-	mutation("backend", 12, 3)
+	mutation("kind", 8, 99)
+	mutation("backend", 12, 99)
 	mutation("zero interval", 16, 0)
 	mutation("zero step", 20, 0)
 	mutation("depth", 28, 65)
@@ -289,4 +293,129 @@ func TestLegacyAndFlameStillWork(t *testing.T) {
 			t.Fatal("legacy output")
 		}
 	}
+}
+
+func TestProtoMemoryAndLines(t *testing.T) {
+	for _, kind := range []uint32{2, 3} {
+		name := map[uint32]string{2: "alloc", 3: "usage"}[kind]
+		t.Run(name, func(t *testing.T) {
+			f, ok := parseData(fixtureKind(2, kind, 1, "root", "hot_leaf at foo.lua:42", 512, 1))
+			if !ok {
+				t.Fatal("parse")
+			}
+			data, err := profileProto(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs := fields(t, data)
+			var st []string
+			var types, samples [][]field
+			locations := map[uint64]struct{ fn, line uint64 }{}
+			functions := map[uint64]uint64{}
+			fnFile := map[uint64]uint64{}
+			for _, v := range fs {
+				switch v.num {
+				case 6:
+					st = append(st, string(v.b))
+				case 1:
+					types = append(types, fields(t, v.b))
+				case 2:
+					samples = append(samples, fields(t, v.b))
+				case 4:
+					ls := fields(t, v.b)
+					var id, fn, line uint64
+					for _, l := range ls {
+						if l.num == 1 {
+							id = l.v
+						}
+						if l.num == 4 {
+							lf := fields(t, l.b)
+							for _, x := range lf {
+								if x.num == 1 {
+									fn = x.v
+								}
+								if x.num == 2 {
+									line = x.v
+								}
+							}
+						}
+					}
+					locations[id] = struct{ fn, line uint64 }{fn, line}
+				case 5:
+					fn := fields(t, v.b)
+					functions[values(fn, 1)[0]] = values(fn, 2)[0]
+					if files := values(fn, 4); len(files) > 0 {
+						fnFile[values(fn, 1)[0]] = files[0]
+					}
+				}
+			}
+			if len(samples) != 1 {
+				t.Fatal("samples")
+			}
+			ids := values(samples[0], 1)
+			weights := values(samples[0], 2)
+			if len(ids) != 2 || weights[0] != 7 || len(weights) != 2 || weights[1] != 7*512 {
+				t.Fatalf("weights %v ids %v", weights, ids)
+			}
+			leaf := locations[ids[0]]
+			if st[functions[leaf.fn]] != "hot_leaf" || leaf.line != 42 || st[fnFile[leaf.fn]] != "foo.lua" {
+				t.Fatalf("line-level leaf %+v names %v", leaf, st)
+			}
+			wantObj, wantSpace := "alloc_objects", "alloc_space"
+			if kind == 3 {
+				wantObj, wantSpace = "inuse_objects", "inuse_space"
+			}
+			if st[values(types[0], 1)[0]] != wantObj || st[values(types[1], 1)[0]] != wantSpace {
+				t.Fatalf("types %v", types)
+			}
+		})
+	}
+	// Windows timer backend is CPU-like (nanosecond weights).
+	f, ok := parseData(fixture(2, 3))
+	if !ok {
+		t.Fatal("timer parse")
+	}
+	data, err := profileProto(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := fields(t, data)
+	var weights []uint64
+	for _, v := range fs {
+		if v.num == 2 {
+			weights = values(fields(t, v.b), 2)
+		}
+	}
+	if len(weights) != 2 || weights[1] != 70000000 {
+		t.Fatalf("timer weights %v", weights)
+	}
+}
+
+func TestModernPprofMemory(t *testing.T) {
+	goexe, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go tool unavailable")
+	}
+	f, ok := parseData(fixtureKind(2, 2, 1, "root", "hot_leaf at foo.lua:42", 512, 1))
+	if !ok {
+		t.Fatal("parse")
+	}
+	path := filepath.Join(t.TempDir(), "mem.pb.gz")
+	if err := showproto(f, path); err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.Command(goexe, "tool", "pprof", "-top", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("go tool pprof: %s %v", output, err)
+	}
+	if !strings.Contains(string(output), "hot_leaf") || !strings.Contains(string(output), "100%") {
+		t.Fatalf("bad top: %s", output)
+	}
+	if !strings.Contains(string(output), "alloc_objects") && !strings.Contains(string(output), "Type: alloc") {
+		// pprof may title the default sample as alloc_objects or alloc_space
+		if !strings.Contains(string(output), "bytes") && !strings.Contains(string(output), "B") {
+			t.Fatalf("memory units: %s", output)
+		}
+	}
+	t.Logf("mem proto: %s", output)
 }
