@@ -239,7 +239,7 @@ static void test_mem_realloc() {
         run(L, "p=require('libplua'); assert(p.start_mem(0,'reg_ma.pro')==0)");
         void *ud = NULL;
         lua_Alloc A = lua_getallocf(L, &ud);
-        ProfilerSession *s = gSessions[L];
+        ProfilerSession *s = get_session(L, false);
         CHECK(s != NULL);
         auto hook = [&]() { run(L, "local reg_hook_tick = 1"); };
         s->memData.nextSample = 0;
@@ -417,7 +417,7 @@ static void test_injected_mem_stop() {
            "reg_holder={} for i=1,5000 do reg_holder[i]={i,tostring(i)} end");
     std::thread t([&]() { lrealstopmem(L); });
     t.join();
-    ProfilerSession *s = gSessions[L];
+    ProfilerSession *s = get_session(L, false);
     CHECK(s && s->pendingMemStop.load() && !s->memRunning);
     run(L, "local n=0 for i=1,100000 do n=n+i end"); // CPU count hooks run SessionHook
     CHECK(file_size("reg_ms_ALLOC_SIZE.pro") > 24);
@@ -449,7 +449,7 @@ static void test_ignore_empty() {
         "assert(p.start(0,'reg_ign.pro')==0)\n"
         "for i=1,5 do pcall(reg_via_pcall) end\n");
     // The session copied the (explicitly empty) list at start.
-    ProfilerSession *s = gSessions[L];
+    ProfilerSession *s = get_session(L, false);
     CHECK(s != NULL);
     CHECK(s->ignoreCount == 0);
     run(L, "assert(p.stop()==0)");
@@ -458,7 +458,7 @@ static void test_ignore_empty() {
     CHECK(lua_int(L, "#p.get_config().ignore_names") == 2);
     std::remove("reg_ign.pro");
     run(L, "assert(p.start(0,'reg_ign.pro')==0)");
-    s = gSessions[L];
+    s = get_session(L, false);
     CHECK(s != NULL && s->ignoreCount == 2);
     run(L, "for i=1,5 do reg_via_pcall() end; assert(p.stop()==0)");
     lua_close(L);
@@ -475,7 +475,7 @@ static void test_boundary_optout() {
     CHECK(lua_int(L, "require('libplua').get_config().boundary_snapshots and 1 or 0") == 0);
     std::remove("reg_nb.pro");
     run(L, "p=require('libplua'); assert(p.start(0,'reg_nb.pro')==0)");
-    ProfilerSession *s = gSessions[L];
+    ProfilerSession *s = get_session(L, false);
     CHECK(s != NULL);
     int mask = lua_gethookmask(L);
     CHECK((mask & (LUA_MASKCALL | LUA_MASKRET)) == 0);
@@ -485,7 +485,8 @@ static void test_boundary_optout() {
     CHECK(file_size("reg_nb.pro") > 24);
     run(L, "p.set_config{boundary_snapshots=true}; assert(p.start(0,'reg_nb.pro')==0)");
     mask = lua_gethookmask(L);
-    if (gSessions[L] && gSessions[L]->useSigprof) {
+    ProfilerSession *s2 = get_session(L, false);
+    if (s2 && s2->useSigprof) {
         CHECK((mask & (LUA_MASKCALL | LUA_MASKRET)) == (LUA_MASKCALL | LUA_MASKRET));
     }
     run(L, "assert(p.stop()==0)");

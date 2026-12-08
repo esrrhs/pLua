@@ -74,7 +74,7 @@ jobs:
         curl -fsSL -o "$RUNNER_TEMP/lua.zip" "https://github.com/lua/lua/archive/refs/tags/v${ver}.zip"
         unzip -q "$RUNNER_TEMP/lua.zip" -d "$RUNNER_TEMP"
         src="$RUNNER_TEMP/lua-${ver}"
-        make -C "$src" -j2 MYCFLAGS="-fPIC -O2"
+        make -C "$src" -j2 MYCFLAGS="-fPIC -O2 -DLUA_USE_LINUX"
         "$src/lua" -v
         echo "LUA55_DIR=$src" >> "$GITHUB_ENV"
 
