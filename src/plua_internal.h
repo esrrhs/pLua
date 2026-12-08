@@ -172,6 +172,11 @@ struct MemProfileData {
     int is_in_hook = 0;
     void *hook_alloc_ptr = 0;
     size_t hook_alloc_sz = 0;
+    // A sampled allocation whose stack has not been captured yet (deferred to
+    // the next Lua hook). Track realloc/free of that block until then.
+    bool hookSamplePending = false;
+    bool hookSampleFreed = false;
+    int allocDepth = 0;           // re-entrancy depth of my_lua_Alloc
 };
 
 struct ProfilerSession {
@@ -179,6 +184,9 @@ struct ProfilerSession {
     bool cpuRunning = false;
     bool memRunning = false;
     bool useSigprof = false; // tick-timer backend (POSIX SIGPROF or Windows timer)
+    // Backend that collected this CPU profile (PLUA_BACKEND_*), kept after the
+    // backend is stopped so stop/close/exit write the correct header.
+    uint32_t cpuBackendId = 0;
     unsigned forkGen = 0;
     int ignoreCount = 0;
 
@@ -203,6 +211,8 @@ struct ProfilerSession {
     // Safe-context requests for count sampling and allocator-driven mem sampling.
     std::atomic<bool> pendingCpuSample{false};
     std::atomic<bool> pendingMemSample{false};
+    // Injected memory stop (lrealstopmem) requested; finalize on the VM thread.
+    std::atomic<bool> pendingMemStop{false};
 };
 
 // ---- globals (defined in plua_common.cpp) ----
@@ -214,6 +224,9 @@ extern int gForceCountBackend;
 extern int gThreadCheck;
 extern std::atomic<int> gThreadMisuse;
 extern std::vector<std::string> gIgnoreNames;
+extern int gIgnoreNamesExplicit;   // 1 = user set ignore_names (possibly empty)
+extern int gBoundarySnapshots;     // 0 = no call/return boundary snapshots
+extern int gVerbose;               // 1 = print "pLua flush ok" on success
 extern unsigned gForkGen;
 
 #if defined(PLUA_HAS_TICK_TIMER)
@@ -235,6 +248,7 @@ unsigned long plua_thread_id();
 bool plua_check_thread();
 void plua_note_thread_misuse();
 bool plua_push_thread_error(lua_State *L, const char *what);
+bool plua_is_owner_thread();
 void isolate_if_stale(ProfilerSession *s);
 int plua_open_profile(const char *path);
 void plua_close_profile(int *fd);
@@ -251,7 +265,6 @@ void release_session_if_idle(ProfilerSession *s);
 
 // ---- stack ----
 std::string get_funcname(lua_State *L, lua_Debug *ar);
-int lastlevel(lua_State *L);
 void clear_string_tables(ProfilerSession *s);
 void init_ignore_names(ProfilerSession *s);
 void get_cur_callstack(ProfilerSession *s, CallStack &cs, bool returning = false);
@@ -267,9 +280,10 @@ bool write_mem_profiles(ProfilerSession *s, const std::string &alloc_path, const
 void clear_cpu_samples(ProfilerSession *s);
 void reset_mem_period_counters(ProfilerSession *s);
 void free_mem_maps(ProfilerSession *s);
-void flush_cpu(ProfilerSession *s);
-void flush_mem(ProfilerSession *s);
+bool flush_cpu(ProfilerSession *s);
+bool flush_mem(ProfilerSession *s);
 int dump_session(ProfilerSession *s, bool rotate);
+bool replace_profile_file(const std::string &tmp, const std::string &dst);
 
 // ---- cpu ----
 void take_cpu_sample(ProfilerSession *s);
@@ -298,5 +312,7 @@ ssize_t gen_next_sample(ProfilerSession *s);
 void take_mem_sample(ProfilerSession *s);
 int lrealstartmemsafe(lua_State *L);
 int lrealstopmemsafe(lua_State *L);
+void maybe_finish_mem_stop(ProfilerSession *s);
+int cpu_boundary_mask(const ProfilerSession *s);
 
 #endif // PLUA_INTERNAL_H

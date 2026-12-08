@@ -20,21 +20,6 @@ std::string get_funcname(lua_State *L, lua_Debug *ar) {
     return buf;
 }
 
-int lastlevel(lua_State *L) {
-    lua_Debug ar;
-    int li = 1, le = 1;
-    while (lua_getstack(L, le, &ar)) {
-        li = le;
-        le *= 2;
-    }
-    while (li < le) {
-        int m = (li + le) / 2;
-        if (lua_getstack(L, m, &ar)) li = m + 1;
-        else le = m;
-    }
-    return le - 1;
-}
-
 void clear_string_tables(ProfilerSession *s) {
     s->string2Id.clear();
     s->id2String.clear();
@@ -50,23 +35,26 @@ void init_ignore_names(ProfilerSession *s) {
     s->ignoreCount = (int)gIgnoreNames.size();
 }
 
-// Walk the Lua debug stack bottom→top. Like vLua (which only keeps CallInfo
-// frames with CIST_LUA), skip pure C frames and record Lua/main frames so a
-// sample that lands while a C API / C callback is active still attributes to
-// the nearest/top Lua caller (source/name/line via lua_getinfo).
+// Walk the Lua debug stack top→bottom (level 0 is the leaf). Like vLua (which
+// only keeps CallInfo frames with CIST_LUA), skip pure C frames and record
+// Lua/main frames so a sample that lands while a C API / C callback is active
+// still attributes to the nearest/top Lua caller (source/name/line via
+// lua_getinfo). Frames are collected leaf-first into a temporary array and then
+// stored root-first, so when the Lua stack is deeper than MAX_STACK_SIZE the
+// leaf (the sampled frame) is kept and only distant ancestors are truncated.
 // Frame identity includes currentline so pprof/flame can show line-level
 // hotspots; the function label still uses linedefined for stability.
 void get_cur_callstack(ProfilerSession *s, CallStack &cs, bool returning) {
     lua_State *L = s->L;
     lua_Debug ar;
-    int last = lastlevel(L);
-    int i = 0;
+    int leafFirst[MAX_STACK_SIZE];
+    int n = 0;
+    int level = returning ? 1 : 0;
     cs.depth = 0;
 
-    while (last >= (returning ? 1 : 0) && lua_getstack(L, last, &ar) && i < MAX_STACK_SIZE) {
+    while (n < MAX_STACK_SIZE && lua_getstack(L, level, &ar)) {
         lua_getinfo(L, "Slnt", &ar);
-        i++;
-        last--;
+        level++;
 
         // Skip C frames — recover surrounding Lua attribution (vLua approach
         // adapted to the public debug API).
@@ -103,8 +91,13 @@ void get_cur_callstack(ProfilerSession *s, CallStack &cs, bool returning) {
             id = iter->second;
         }
 
-        LLOG("%s %d %d", funcname.c_str(), id, last);
-        cs.stack[cs.depth] = id;
-        cs.depth++;
+        LLOG("%s %d %d", funcname.c_str(), id, level);
+        leafFirst[n++] = id;
     }
+
+    // Reverse into root-first order (the .pro layout is unchanged).
+    for (int i = 0; i < n; i++) {
+        cs.stack[i] = leafFirst[n - 1 - i];
+    }
+    cs.depth = n;
 }

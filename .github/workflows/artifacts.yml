@@ -43,12 +43,21 @@ jobs:
           -DLUA_LIBRARIES="${LUA_PREFIX}/lib/liblua.dylib" \
           || cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
         cmake --build build --config Release
+    # macos-latest is Apple Silicon; the build is not a universal (x86_64 +
+    # arm64) binary, so name the artifact after the runner architecture.
     - name: Package
-      run: bash scripts/package.sh macos-universal
+      run: |
+        case "$(uname -m)" in
+          arm64|aarch64) arch=arm64 ;;
+          x86_64) arch=amd64 ;;
+          *) arch="$(uname -m)" ;;
+        esac
+        bash scripts/package.sh "macos-${arch}"
+        echo "name=plua-macos-${arch}" >> "$GITHUB_ENV"
     - uses: actions/upload-artifact@v4
       with:
-        name: plua-macos
-        path: artifacts/plua-macos-universal
+        name: ${{ env.name }}
+        path: artifacts/plua-macos-*
 
   windows:
     runs-on: windows-latest

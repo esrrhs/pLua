@@ -152,82 +152,137 @@ bool write_mem_profiles(ProfilerSession *s, const std::string &alloc_path, const
     return a && u;
 }
 
-void flush_cpu(ProfilerSession *s) {
-    plua_close_profile(&s->cpuData.fd);
-    if (s->cpuFilename.empty()) {
-        clear_cpu_samples(s);
-        return;
-    }
-    if (s->cpuFlushed && s->cpuData.total <= 0) {
-        return;
-    }
-    LLOG("flush cpu...");
-    bool ok = write_cpu_profile(s, s->cpuFilename);
-    int total = s->cpuData.total;
-    s->cpuFlushed = true;
-    clear_cpu_samples(s);
+static void report_flush(bool ok, int total, const char *path) {
     if (ok) {
-        printf("pLua flush ok %d\n", total);
+        // Success is quiet unless PLUA_VERBOSE=1.
+        if (gVerbose) printf("pLua flush ok %d\n", total);
     } else {
-        printf("pLua flush failed (write error), samples=%d\n", total);
+        fprintf(stderr, "pLua flush failed (write error) %s, samples=%d\n", path ? path : "", total);
     }
 }
 
-void flush_mem(ProfilerSession *s) {
+static std::string tmp_profile_path(const std::string &path) {
+    return path + ".plua-tmp";
+}
+
+bool replace_profile_file(const std::string &tmp, const std::string &dst) {
+#if defined(PLUA_WINDOWS)
+    if (!MoveFileExA(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        remove(tmp.c_str());
+        return false;
+    }
+    return true;
+#else
+    if (rename(tmp.c_str(), dst.c_str()) != 0) {
+        remove(tmp.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
+
+// Returns true when the profile is on disk (written now or already flushed).
+bool flush_cpu(ProfilerSession *s) {
+    plua_close_profile(&s->cpuData.fd);
+    if (s->cpuFilename.empty()) {
+        clear_cpu_samples(s);
+        return true;
+    }
+    if (s->cpuFlushed && s->cpuData.total <= 0) {
+        return true;
+    }
+    LLOG("flush cpu...");
+    std::string tmp = tmp_profile_path(s->cpuFilename);
+    bool ok = write_cpu_profile(s, tmp) && replace_profile_file(tmp, s->cpuFilename);
+    int total = s->cpuData.total;
+    if (ok) {
+        s->cpuFlushed = true;
+        clear_cpu_samples(s);
+    }
+    report_flush(ok, total, s->cpuFilename.c_str());
+    return ok;
+}
+
+bool flush_mem(ProfilerSession *s) {
     plua_close_profile(&s->memData.alloc_size_fd);
     plua_close_profile(&s->memData.usage_fd);
     if (s->memFilename.empty()) {
         free_mem_maps(s);
-        return;
+        return true;
     }
     if (s->memFlushed && s->memData.total <= 0 && s->memData.callstack.empty()) {
-        return;
+        return true;
     }
     LLOG("flush mem...");
-    bool ok = write_mem_profiles(s, get_mem_filename(s->memFilename, "_ALLOC_SIZE"),
-                                 get_mem_filename(s->memFilename, "_USAGE"));
+    std::string a = get_mem_filename(s->memFilename, "_ALLOC_SIZE");
+    std::string u = get_mem_filename(s->memFilename, "_USAGE");
+    std::string ta = tmp_profile_path(a);
+    std::string tu = tmp_profile_path(u);
+    bool ok = write_mem_profiles(s, ta, tu);
+    if (ok) ok = replace_profile_file(ta, a);
+    else remove(ta.c_str());
+    if (ok) ok = replace_profile_file(tu, u);
+    else remove(tu.c_str());
     int total = s->memData.total;
-    s->memFlushed = true;
-    free_mem_maps(s);
     if (ok) {
-        printf("pLua flush ok %d\n", total);
-    } else {
-        printf("pLua flush failed (write error), samples=%d\n", total);
+        s->memFlushed = true;
+        free_mem_maps(s);
     }
+    report_flush(ok, total, s->memFilename.c_str());
+    return ok;
 }
 
+// Mid-run snapshot (rotate=false) or rotation (rotate=true). Writes go to a
+// temporary file that replaces the destination only when complete, so a failed
+// write neither truncates an earlier snapshot nor loses in-memory samples.
+// Returns 0 on success, -1 if any profile could not be written.
 int dump_session(ProfilerSession *s, bool rotate) {
     if (!s) return 0;
     isolate_if_stale(s);
 #if defined(PLUA_HAS_TICK_TIMER)
     drain_cpu_ticks();
 #endif
-    bool did = false;
+    int ret = 0;
     if (s->cpuRunning || s->cpuData.total > 0 || !s->cpuFilename.empty()) {
         std::string path = s->cpuFilename;
-        if (rotate) {
-            s->cpuRotateIndex++;
-            path = rotated_path(s->cpuFilename, s->cpuRotateIndex);
+        if (rotate && !path.empty()) {
+            path = rotated_path(s->cpuFilename, s->cpuRotateIndex + 1);
         }
         if (!path.empty()) {
-            write_cpu_profile(s, path);
-            did = true;
+            std::string tmp = tmp_profile_path(path);
+            bool ok = write_cpu_profile(s, tmp) && replace_profile_file(tmp, path);
+            if (!ok) {
+                fprintf(stderr, "pLua %s failed (write error) %s\n", rotate ? "rotate" : "dump", path.c_str());
+                ret = -1;
+            } else if (rotate) {
+                s->cpuRotateIndex++;
+                clear_cpu_samples(s);
+            }
         }
-        if (rotate) clear_cpu_samples(s);
     }
     if (s->memRunning || s->memData.total > 0 || !s->memFilename.empty()) {
         std::string base = s->memFilename;
-        if (rotate) {
-            s->memRotateIndex++;
-            base = rotated_path(s->memFilename, s->memRotateIndex);
+        if (rotate && !base.empty()) {
+            base = rotated_path(s->memFilename, s->memRotateIndex + 1);
         }
         if (!base.empty()) {
-            write_mem_profiles(s, get_mem_filename(base, "_ALLOC_SIZE"),
-                               get_mem_filename(base, "_USAGE"));
-            did = true;
+            std::string a = get_mem_filename(base, "_ALLOC_SIZE");
+            std::string u = get_mem_filename(base, "_USAGE");
+            std::string ta = tmp_profile_path(a);
+            std::string tu = tmp_profile_path(u);
+            bool ok = write_mem_profiles(s, ta, tu);
+            if (ok) ok = replace_profile_file(ta, a);
+            else remove(ta.c_str());
+            if (ok) ok = replace_profile_file(tu, u);
+            else remove(tu.c_str());
+            if (!ok) {
+                fprintf(stderr, "pLua %s failed (write error) %s\n", rotate ? "rotate" : "dump", base.c_str());
+                ret = -1;
+            } else if (rotate) {
+                s->memRotateIndex++;
+                reset_mem_period_counters(s);
+            }
         }
-        if (rotate) reset_mem_period_counters(s);
     }
-    (void)did;
-    return 0;
+    return ret;
 }

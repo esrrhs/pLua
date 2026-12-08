@@ -46,6 +46,10 @@ static int lstop(lua_State *L) {
     LLOG("lstop %s", s ? s->cpuFilename.c_str() : "");
     int ret = lrealstop(L);
     lua_pushinteger(L, ret);
+    if (ret != 0) {
+        lua_pushstring(L, "cpu stop: failed to write profile (samples kept; retry with dump())");
+        return 2;
+    }
     return 1;
 }
 
@@ -87,9 +91,13 @@ static int lstop_mem(lua_State *L) {
     if (plua_push_thread_error(L, "stop_mem")) return 2;
     ProfilerSession *s = get_session(L, false);
     LLOG("lstop_mem %s", s ? s->memFilename.c_str() : "");
-    int ret = lrealstopmem(L);
-    lrealstopmemsafe(L);
+    lrealstopmem(L);
+    int ret = lrealstopmemsafe(L);
     lua_pushinteger(L, ret);
+    if (ret != 0) {
+        lua_pushstring(L, "mem stop: failed to write profile (samples kept; retry with dump())");
+        return 2;
+    }
     return 1;
 }
 
@@ -114,6 +122,8 @@ static void push_config_table(lua_State *L) {
     lua_setfield(L, -2, "cpu_backend");
     lua_pushboolean(L, gThreadCheck ? 1 : 0);
     lua_setfield(L, -2, "thread_check");
+    lua_pushboolean(L, gBoundarySnapshots ? 1 : 0);
+    lua_setfield(L, -2, "boundary_snapshots");
     push_ignore_table(L);
     lua_setfield(L, -2, "ignore_names");
 }
@@ -230,9 +240,16 @@ static int lset_config(lua_State *L) {
         }
         lua_pop(L, 1);
 
+        lua_getfield(L, 1, "boundary_snapshots");
+        if (lua_isboolean(L, -1)) {
+            gBoundarySnapshots = lua_toboolean(L, -1) ? 1 : 0;
+        }
+        lua_pop(L, 1);
+
         lua_getfield(L, 1, "ignore_names");
         if (lua_istable(L, -1)) {
             gIgnoreNames.clear();
+            gIgnoreNamesExplicit = 1; // {} really means "ignore nothing"
             size_t n = lua_rawlen(L, -1);
             for (size_t i = 1; i <= n; i++) {
                 lua_rawgeti(L, -1, (int)i);
@@ -272,6 +289,11 @@ static int ldump(lua_State *L) {
     }
     int ret = dump_session(s, rotate);
     lua_pushinteger(L, ret);
+    if (ret != 0) {
+        lua_pushstring(L, rotate ? "rotate failed: write error (samples kept, rotate index unchanged)"
+                                 : "dump failed: write error");
+        return 2;
+    }
     return 1;
 }
 

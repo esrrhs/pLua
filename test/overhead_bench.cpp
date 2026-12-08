@@ -77,8 +77,9 @@ int main(int argc, char **argv) {
     };
     struct Mode { const char *name; const char *setup; bool profile; } modes[] = {
         {"baseline", "local p=require('libplua')", false},
-        {"count", "local p=require('libplua'); p.set_config{cpu_backend='count',cpu_hook_count=1000}", true},
-        {"tick", "local p=require('libplua'); p.set_config{cpu_backend='sigprof',cpu_interval_ms=10,cpu_hook_count=1000}", true},
+        {"count", "local p=require('libplua'); p.set_config{cpu_backend='count',cpu_hook_count=1000,boundary_snapshots=true}", true},
+        {"tick", "local p=require('libplua'); p.set_config{cpu_backend='sigprof',cpu_interval_ms=10,cpu_hook_count=1000,boundary_snapshots=true}", true},
+        {"tick_nobnd", "local p=require('libplua'); p.set_config{cpu_backend='sigprof',cpu_interval_ms=10,cpu_hook_count=1000,boundary_snapshots=false}", true},
     };
 
     std::printf("pLua overhead bench  repeats=%d  (median wall seconds)\n", repeats);
@@ -103,6 +104,7 @@ int main(int argc, char **argv) {
         }
     }
     std::printf("tick = SIGPROF or Windows process-CPU timer (call/return snapshots on).\n");
+    std::printf("tick_nobnd = same tick backend with boundary_snapshots=false (no C-boundary snapshots).\n");
     std::printf("Numbers are machine-specific; re-run ./bin/overhead_bench to refresh.\n");
     return 0;
 }

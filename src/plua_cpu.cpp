@@ -57,7 +57,9 @@ void SessionHook(lua_State *L, lua_Debug *par) {
 #endif
     ProfilerSession *s = get_session(L, false);
     if (s) isolate_if_stale(s);
-    if (!s || s->L != L || (!s->cpuRunning && !s->memRunning && !s->pendingMemSample.load(std::memory_order_relaxed))) {
+    if (!s || s->L != L || (!s->cpuRunning && !s->memRunning &&
+                            !s->pendingMemSample.load(std::memory_order_relaxed) &&
+                            !s->pendingMemStop.load(std::memory_order_relaxed))) {
 #if defined(PLUA_HAS_TICK_TIMER)
         snapshot_cpu_owner(NULL, false); // inherited coroutine hook: not enrolled
         if (gTickTimerUsers > 0 && s && s->L == L) {
@@ -68,7 +70,8 @@ void SessionHook(lua_State *L, lua_Debug *par) {
         if (gTickTimerUsers > 0 && (!s || s->L != L)) {
             // Keep inherited boundary hooks: removing them would silently bill
             // the parent on the coroutine's SECOND resume.
-            lua_sethook(L, SessionHook, LUA_MASKCALL | LUA_MASKRET | LUA_MASKCOUNT, DEFAULT_CPU_HOOK_COUNT);
+            int inherited = LUA_MASKCOUNT | (gBoundarySnapshots ? (LUA_MASKCALL | LUA_MASKRET) : 0);
+            lua_sethook(L, SessionHook, inherited, DEFAULT_CPU_HOOK_COUNT);
             return;
         }
 #endif
@@ -93,9 +96,13 @@ void SessionHook(lua_State *L, lua_Debug *par) {
 #if defined(PLUA_HAS_TICK_TIMER)
             forget_cpu_owner(s);
 #endif
-            flush_cpu(s);
+            // Keep the output path if the write failed so dump()/close() can retry.
+            bool flushed = flush_cpu(s);
+            if (flushed) {
+                s->cpuFilename.clear();
+            }
             if (!s->memRunning) {
-                clear_string_tables(s);
+                if (flushed) clear_string_tables(s);
                 release_session_if_idle(s);
                 return; // session may be deleted
             }
@@ -103,6 +110,13 @@ void SessionHook(lua_State *L, lua_Debug *par) {
     }
     if (didMem) {
         take_mem_sample(s);
+    }
+    if (s->pendingMemStop.load(std::memory_order_relaxed)) {
+        // Injected lrealstopmem: finalize on the VM thread at the next hook,
+        // without waiting for another allocation.
+        maybe_finish_mem_stop(s);
+        s = get_session(L, false);
+        if (!s) return;
     }
 
 #if defined(PLUA_HAS_TICK_TIMER)
@@ -113,7 +127,7 @@ void SessionHook(lua_State *L, lua_Debug *par) {
 
 void rearm_session_hook(ProfilerSession *s) {
     if (!s || !s->L) return;
-    const int boundaryMask = (s->cpuRunning && s->useSigprof) ? LUA_MASKCALL | LUA_MASKRET : 0;
+    const int boundaryMask = cpu_boundary_mask(s);
     if (s->pendingMemSample.load(std::memory_order_relaxed)) {
         lua_sethook(s->L, SessionHook, LUA_MASKCOUNT | boundaryMask, 1);
         return;
@@ -135,7 +149,7 @@ void request_hook(ProfilerSession *s, bool cpu, bool mem) {
     if (cpu) s->pendingCpuSample.store(true, std::memory_order_relaxed);
     if (mem) s->pendingMemSample.store(true, std::memory_order_relaxed);
     if (s->L) {
-        lua_sethook(s->L, SessionHook, LUA_MASKCOUNT | ((s->cpuRunning && s->useSigprof) ? LUA_MASKCALL | LUA_MASKRET : 0), 1);
+        lua_sethook(s->L, SessionHook, LUA_MASKCOUNT | cpu_boundary_mask(s), 1);
     }
 }
 
@@ -299,6 +313,11 @@ int start_cpu_backend(ProfilerSession *s) {
         int result = start_tick_timer(s);
         if (result == 0) {
             s->useSigprof = true;
+#if defined(PLUA_WINDOWS)
+            s->cpuBackendId = PLUA_BACKEND_TIMER;
+#else
+            s->cpuBackendId = PLUA_BACKEND_SIGPROF;
+#endif
             return 0;
         }
         // Conflicting interval is a hard error (another session owns the timer
@@ -311,9 +330,16 @@ int start_cpu_backend(ProfilerSession *s) {
     }
 #endif
     s->useSigprof = false;
+    s->cpuBackendId = PLUA_BACKEND_COUNT;
     s->pendingCpuSample.store(false, std::memory_order_relaxed);
     // SessionHook / rearm_session_hook arms LUA_MASKCOUNT sampling.
     return 0;
+}
+
+// Call/return boundary snapshots for the tick backends, unless opted out.
+int cpu_boundary_mask(const ProfilerSession *s) {
+    if (!gBoundarySnapshots) return 0;
+    return (s && s->cpuRunning && s->useSigprof) ? (LUA_MASKCALL | LUA_MASKRET) : 0;
 }
 
 void stop_cpu_backend(ProfilerSession *s) {
@@ -339,19 +365,23 @@ int lrealstopsafe(lua_State *L) {
     isolate_if_stale(s);
     // A sample limit may have cleared cpuRunning; still tear down open resources.
     bool was_running = s->cpuRunning || s->cpuData.fd >= 0 || s->cpuData.total > 0 || s->useSigprof || !s->cpuFilename.empty();
+    int ret = 0;
     if (was_running) {
         stop_cpu_backend(s);
         s->cpuRunning = false;
-        flush_cpu(s);
-        s->cpuFilename.clear();
-        if (!s->memRunning) {
+        if (flush_cpu(s)) {
+            s->cpuFilename.clear();
+        } else {
+            ret = -1; // keep samples + path so dump() can retry
+        }
+        if (ret == 0 && !s->memRunning) {
             clear_string_tables(s);
         }
     }
     if (!s->memRunning) {
         release_session_if_idle(s);
     }
-    return 0;
+    return ret;
 }
 
 extern "C" int lrealstop(lua_State *L) {

@@ -15,6 +15,9 @@ int gForceCountBackend = 0; // 1 = force LUA_MASKCOUNT
 int gThreadCheck = 1;
 std::atomic<int> gThreadMisuse{0};
 std::vector<std::string> gIgnoreNames;
+int gIgnoreNamesExplicit = 0;
+int gBoundarySnapshots = 1;
+int gVerbose = 0;
 unsigned gForkGen = 0;
 
 #if defined(PLUA_HAS_TICK_TIMER)
@@ -97,11 +100,21 @@ void load_env_defaults() {
     if (tc && (strcmp(tc, "0") == 0 || strcmp(tc, "off") == 0 || strcmp(tc, "false") == 0)) {
         gThreadCheck = 0;
     }
+    const char *bs = getenv("PLUA_BOUNDARY_SNAPSHOTS");
+    if (bs && (strcmp(bs, "0") == 0 || strcmp(bs, "off") == 0 || strcmp(bs, "false") == 0)) {
+        gBoundarySnapshots = 0;
+    }
+    const char *vb = getenv("PLUA_VERBOSE");
+    if (vb && *vb && strcmp(vb, "0") != 0 && strcmp(vb, "off") != 0 && strcmp(vb, "false") != 0) {
+        gVerbose = 1;
+    }
     ensure_default_ignore();
     ensure_runtime_guards();
 }
 
 void ensure_default_ignore() {
+    // An explicit ignore_names = {} from set_config means "ignore nothing".
+    if (gIgnoreNamesExplicit) return;
     if (!gIgnoreNames.empty()) return;
     for (int i = 0; i < kDefaultIgnoreNameCount; i++) {
         gIgnoreNames.push_back(kDefaultIgnoreNames[i]);
@@ -129,6 +142,13 @@ bool plua_check_thread() {
         return false;
     }
     return true;
+}
+
+bool plua_is_owner_thread() {
+    // Unlike plua_check_thread, never claims ownership for the calling thread.
+    if (!gThreadCheck) return true;
+    if (gOwnerThreadSet.load(std::memory_order_relaxed) == 0) return true;
+    return gOwnerThreadId.load(std::memory_order_relaxed) == plua_thread_id();
 }
 
 void plua_note_thread_misuse() {
@@ -245,6 +265,10 @@ bool plua_backend_is_tick(const char *b) {
 }
 
 uint32_t plua_cpu_backend_id(const ProfilerSession *s) {
+    // Prefer the backend recorded when sampling started: stop/close/exit clear
+    // useSigprof before the final flush, which used to relabel SIGPROF/timer
+    // profiles as count.
+    if (s && s->cpuBackendId != 0) return s->cpuBackendId;
     if (!s || !s->useSigprof) return PLUA_BACKEND_COUNT;
 #if defined(PLUA_WINDOWS)
     return PLUA_BACKEND_TIMER;

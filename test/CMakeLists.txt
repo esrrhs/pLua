@@ -26,3 +26,12 @@ target_include_directories(overhead_bench PRIVATE ${LUA_INCLUDE_DIR})
 target_link_libraries(overhead_bench PRIVATE plua ${LUA_LIBRARIES} ${CMAKE_DL_LIBS})
 # Runnable locally and in CI without pass/fail thresholds (prints a table).
 add_test(NAME OverheadBenchSmoke COMMAND overhead_bench 1)
+
+add_executable(regression_test regression_test.cpp)
+target_include_directories(regression_test PRIVATE ${LUA_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(regression_test PRIVATE plua ${LUA_LIBRARIES} ${CMAKE_DL_LIBS})
+find_package(Threads)
+if(Threads_FOUND)
+    target_link_libraries(regression_test PRIVATE Threads::Threads)
+endif()
+add_test(NAME RegressionTest COMMAND regression_test)

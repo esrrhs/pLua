@@ -137,5 +137,9 @@ void release_session_if_idle(ProfilerSession *s) {
     if (s->cpuRunning || s->memRunning) return;
     if (s->cpuData.fd >= 0 || s->memData.alloc_size_fd >= 0 || s->memData.usage_fd >= 0) return;
     if (s->memData.oldAlloc) return;
+    // Unwritten samples left behind by a failed final flush: keep the session
+    // so dump()/close() can retry writing them.
+    if (!s->cpuFilename.empty() && s->cpuData.total > 0) return;
+    if (!s->memFilename.empty() && (!s->memFlushed || s->memData.total > 0)) return;
     destroy_session(s);
 }

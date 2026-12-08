@@ -41,7 +41,7 @@ Lua 性能及内存分析工具。
 
 ### Lua 版本
 
-支持 **Lua 5.2 / 5.3 / 5.4**（依赖 `luaL_newlib` / `luaL_checkversion` / `luaL_requiref`）。CI 在 Ubuntu 上覆盖该版本矩阵，并运行 ASan/UBSan。
+支持 **Lua 5.2 / 5.3 / 5.4 / 5.5**（依赖 `luaL_newlib` / `luaL_checkversion` / `luaL_requiref`）。CI 在 Ubuntu 上覆盖 5.2–5.4 版本矩阵，另有一个从源码构建 Lua 5.5.1 的 Ubuntu 任务，并运行 ASan/UBSan。Lua 5.5 在开启 call hook 时会投递 `LUA_HOOKTAILCALL` 事件；pLua 把它当作 call 边界处理，尾调用精度测试在 5.5.1 上通过。
 
 **Lua 5.1 与 LuaJIT 不受支持，并且正式定为 wontfix。** 模块加载、registry 锚点与整数 API 均以 5.2+ 为准；LuaJIT 的 debug hook / trace 是另一套 VM。不会再单独做 5.1/JIT 后端。
 
@@ -196,6 +196,8 @@ p.stop_mem()
 ./hookso call $PID libplua.so lrealstopmem i=123456
 ```
 
+`lrealstopmem` 会停止内存采样；如果它在 VM 所属线程上执行，会立即恢复原分配器并写出内存 profile，即使目标之后不再分配。如果它在其它 OS 线程上执行，则只标记待停止（不会从该线程调用 Lua），由所属 VM 线程在下一次 Lua hook 或分配时完成收尾。若 VM 完全空闲、之后既不执行 Lua 也不分配，则待停止状态由 `stop_mem()` / `close()` / `lua_close` 完成收尾。
+
 ---
 
 ### 3. 多 `lua_State`
@@ -219,7 +221,7 @@ p.stop_mem()
 - **不要**在同一 State 上同时运行其它也会调用 `lua_sethook` 的调试器 / 分析器 / 覆盖率工具——彼此会互相覆盖，导致采样缺失或对方工具失效。
 - 在接入其它基于 hook 的工具之前，请先 `stop` / `stop_mem` / `close` 停止 pLua。
 
-**协程。** Lua 5.2–5.4 创建新线程时可能复制 debug hook，但这**不代表**创建了 pLua 会话。需要分析的协程应在自身内部显式 `start` / `stop`。已注册的协程会被保活，直到 stop/close 或全局 `lua_close`。
+**协程。** Lua 5.2–5.5 创建新线程时可能复制 debug hook，但这**不代表**创建了 pLua 会话。需要分析的协程应在自身内部显式 `start` / `stop`。已注册的协程会被保活，直到 stop/close 或全局 `lua_close`。
 
 - 在开始采样**之后**创建的未注册协程，在支持的 Lua 版本上会继承边界 hook；其 CPU tick 会被排除，重复 yield/resume 也一样。
 - **预先存在且没有 hook 的协程，以及从 C 进入的未插桩 Lua State，公共 API 无法检测。** 其耗时可能归给外层 `coroutine.resume` / C 桥的 Lua 调用者。应显式注册，或解读父线程结果时排除这类工作负载。
@@ -255,15 +257,22 @@ p.dump({ rotate = true })
 
 `start` / `start_mem` 失败时返回 `-1`，并在第二个返回值给出错误说明（例如已在运行、缺少输出路径、OS 线程不匹配）。导出的 C 接口 `lrealdump` / `lrealrotate` 供 hookso 使用。
 
+**写文件失败。** `dump`、`dump({ rotate = true })`、`stop`、`stop_mem` 先写入临时文件 `*.plua-tmp`，只有完整写完才替换目标文件。写失败时返回 `-1` 并在第二个返回值给出错误说明，同时向 stderr 输出 `pLua ... failed (write error)`；内存中的样本会保留，rotate 也不会递增序号，修正路径后可用 `dump()` 重试。由于采用临时文件再改名，失败的重写不会截断之前的快照。若 CPU 与内存同时轮转且只有一个写失败，写成功的那一个仍会完成轮转。导出的 `lrealdump` / `lrealrotate` / `lrealstop` 失败时返回 `-1`。
+
+成功的 flush 默认不再输出。设置 `PLUA_VERBOSE=1` 可恢复 `pLua flush ok N`。
+
 `set_config` / `get_config` 还支持：
 
 ```lua
 p.set_config({
   ignore_names = { "function 'pcall'", "function 'xpcall'" }, -- 替换默认列表
   thread_check = true,   -- 默认开启；设为 false 可关闭所属线程检查
-  cpu_backend = "timer"  -- "sigprof" 的别名；Windows 默认是进程 CPU 定时器
+  cpu_backend = "timer", -- "sigprof" 的别名；Windows 默认是进程 CPU 定时器
+  boundary_snapshots = true -- 默认开启；false 关闭 call/return 快照（见下文）
 })
 ```
+
+`ignore_names = {}` 表示显式清空默认忽略列表（什么都不忽略）。不传 `ignore_names` 则保留默认列表。
 
 忽略列表在下一次 `start` / `start_mem` 时生效（中途修改请先 close 或开新会话）。匹配的是函数标签（如 `function 'pcall'`），不是行号后缀。
 
@@ -294,6 +303,10 @@ print(cfg.cpu_backend, cfg.cpu_interval_ms, cfg.cpu_hook_count, cfg.mem_rate)
 | `PLUA_MEM_RATE` | 内存采样周期（字节） | `524288` |
 | `PLUA_CPU_BACKEND` | `sigprof` / `timer` 或 `count` / `maskcount` | POSIX 默认 `sigprof`，Windows 默认 `timer` |
 | `PLUA_THREAD_CHECK` | `0` / `off` / `false` 关闭所属线程检查 | 默认开启 |
+| `PLUA_BOUNDARY_SNAPSHOTS` | `0` / `off` / `false` 关闭 call/return 边界快照 | 默认开启 |
+| `PLUA_VERBOSE` | 除 `0` / `off` / `false` 外的值会输出 `pLua flush ok N` | 默认安静 |
+
+**边界快照开关。** SIGPROF / Windows 定时器后端会安装 Lua `call`/`return` hook，把 C 中消耗的 CPU tick 归给周围的 Lua 帧。这些 hook 在每次 Lua 调用和返回时都会遍历调试栈，对调用密集的代码开销很大（`test/OVERHEAD.md` 中可达几十倍）。设置 `boundary_snapshots = false`（或 `PLUA_BOUNDARY_SNAPSHOTS=0`）可跳过这些快照：定时器仍会采样，但 C 内的时间会归到下一个 count hook / Lua 边界看到的栈，而不是进入 C 之前的快照。默认保持精确行为。该设置是进程级的。
 
 ---
 
@@ -307,7 +320,9 @@ print(cfg.cpu_backend, cfg.cpu_interval_ms, cfg.cpu_hook_count, cfg.mem_rate)
 | `2` | 内存 `*_ALLOC_SIZE` | `1` 分配器 | `mem_rate`（字节） | `1` |
 | `3` | 内存 `*_USAGE` | `1` 分配器 | `mem_rate`（字节） | `1` |
 
-旧版 v1 只有 magic + version `1`；v0 没有头部。负载不变：每条记录为 count/权重、深度和 64 个根帧在前的 frame ID；尾部字符串表为若干 `(名称字节、字节长度、ID)`，最后为条目数。帧名带有 ` at source:currentline` 后缀，用于行号级归因。空 profile 也有合法尾表。SIGPROF / Windows 定时器权重是已投递 tick 数，count 权重是 hook 样本数，内存权重是采样分配**次数**（估计字节 ≈ count × `mem_rate`，泊松采样）。`tools/plua` 支持 v0/v1/v2，拒绝未知版本和畸形/截断记录；旧转换器需更新后才能读取 v2。
+CPU backend 字段记录的是实际采集样本的后端。它在开始采样时确定，因此运行中的 `dump()`、`stop()`、达到样本上限自动停止以及进程退出（`lua_close`）写出的值一致；SIGPROF / 定时器 profile 在 stop 之后经 `tools/plua -proto` 仍保留 `cpu/nanoseconds`。
+
+旧版 v1 只有 magic + version `1`；v0 没有头部。负载不变：每条记录为 count/权重、深度和 64 个根帧在前的 frame ID（Lua 栈超过 64 帧时保留叶子帧，丢弃最远的祖先帧）；尾部字符串表为若干 `(名称字节、字节长度、ID)`，最后为条目数。帧名带有 ` at source:currentline` 后缀，用于行号级归因。空 profile 也有合法尾表。SIGPROF / Windows 定时器权重是已投递 tick 数，count 权重是 hook 样本数，内存权重是采样分配**次数**（估计字节 ≈ count × `mem_rate`，泊松采样）。`tools/plua` 支持 v0/v1/v2，拒绝未知版本和畸形/截断记录；旧转换器需更新后才能读取 v2。
 
 ---
 

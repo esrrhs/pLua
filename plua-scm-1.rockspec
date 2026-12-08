@@ -6,7 +6,7 @@ source = {
 description = {
    summary = "Lua CPU and memory profiler with pprof / FlameGraph export",
    detailed = [[
-      pLua is a shared-library profiler for Lua 5.2–5.4. It samples CPU
+      pLua is a shared-library profiler for Lua 5.2–5.5. It samples CPU
       (POSIX SIGPROF or a Windows process-CPU timer, with a VM-count fallback)
       and memory allocations, writes .pro files, and ships a Go converter
       for FlameGraph and modern pprof profiles.
@@ -15,7 +15,7 @@ description = {
    license = "MIT"
 }
 dependencies = {
-   "lua >= 5.2, < 5.5"
+   "lua >= 5.2, < 5.6"
 }
 build = {
    type = "builtin",

@@ -56,6 +56,41 @@ jobs:
         cd ../tools
         ./show.sh ../test
 
+  ubuntu-lua55:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y golang-go pkg-config
+
+    # Lua 5.5 is not packaged by Ubuntu; build 5.5.1 from the GitHub mirror.
+    # The flat 5.5 makefile has no "linux" target, so use the default target.
+    - name: Build Lua 5.5.1
+      run: |
+        ver=5.5.1
+        curl -fsSL -o "$RUNNER_TEMP/lua.zip" "https://github.com/lua/lua/archive/refs/tags/v${ver}.zip"
+        unzip -q "$RUNNER_TEMP/lua.zip" -d "$RUNNER_TEMP"
+        src="$RUNNER_TEMP/lua-${ver}"
+        make -C "$src" -j2 MYCFLAGS="-fPIC -O2"
+        "$src/lua" -v
+        echo "LUA55_DIR=$src" >> "$GITHUB_ENV"
+
+    - name: Configure CMake
+      run: |
+        cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+          -DLUA_INCLUDE_DIR="$LUA55_DIR" \
+          -DLUA_LIBRARIES="$LUA55_DIR/liblua.a" \
+          -DLUA_EXECUTABLE="$LUA55_DIR/lua"
+
+    - name: Build
+      run: cmake --build build --config Release
+
+    - name: Run Unit Tests
+      run: ctest --test-dir build --output-on-failure
+
   ubuntu-asan:
     runs-on: ubuntu-latest
     steps:

@@ -74,17 +74,41 @@ retained. Real `go tool pprof -top` accepts CPU and count fixtures: 7 samples at
 A real C workload converted through `bin/plua -proto` was also accepted (680ms
 flat at `hot_caller`); the count workload reports 2000 samples at `count_hot`.
 
-Memory/v0/v1 cannot reliably identify CPU/backend/period and are explicitly
-rejected by `-proto`, rather than mislabeled. Their legacy/flame output remains
-available. No native C unwinding, line-level sampling, rotation, new dependency,
-or timestamp/duration inference is introduced.
+Legacy memory/v0/v1 files cannot reliably identify CPU/backend/period and are
+explicitly rejected by `-proto`, rather than mislabeled. Their legacy/flame
+output remains available. Memory v2 files (`_ALLOC_SIZE` / `_USAGE`) do carry
+the v2 header and are exported by `-proto`.
+
+Later work added what the paragraph above once listed as absent:
+
+- **Line-level hotspots**: recorded frame names carry a ` at source:currentline`
+  suffix, and `-proto` fills pprof `Location.line` / `Function.filename`.
+- **Mid-run dump / rotation**: `dump()` snapshots without stopping;
+  `dump({ rotate = true })` writes `path.N.pro` and starts a new period.
+- **Recorded CPU backend**: the v2 header stores the backend that actually
+  collected the samples (SIGPROF 1, count 2, Windows timer 3). `stop()`,
+  sample-limit auto-stop and `lua_close` no longer relabel a tick profile as
+  count.
+- **Deep stacks**: stacks deeper than 64 frames are walked from the leaf, so the
+  sampled leaf frame is kept and only distant ancestors are truncated. The
+  `.pro` layout (root-first, at most 64 frames) is unchanged.
+- **Write failures**: `dump` / `rotate` / `stop` / `stop_mem` write a temporary
+  file and replace the destination only when complete. A failure returns `-1`
+  plus an error string, keeps the in-memory samples, and does not advance the
+  rotate index.
+
+No native C unwinding, new dependency, or timestamp/duration inference is
+introduced.
 
 ## Remaining limits
 
 See both READMEs: one OS thread, process-CPU contamination from other native
 threads, kernel signal coalescing, stale intervals/error unwinds/continuations,
 pre-existing unhooked coroutines and uninstrumented state transitions, erased
-tail callers, maximum 64 frames, and workload-dependent call/return-hook overhead.
+tail callers, maximum 64 frames (deeper stacks keep the leaf and drop distant
+ancestors), and workload-dependent call/return-hook overhead (can be disabled
+with `boundary_snapshots = false` / `PLUA_BOUNDARY_SNAPSHOTS=0`, at the cost of
+C-time attribution).
 Count backend cannot measure C CPU time. SIGPROF/ITIMER_PROF remain exclusive to
 pLua. Local Linux builds/tests and ASAN+UBSAN precision/lifecycle checks were run;
 Windows/macOS and Lua 5.2/5.3 runtime behavior still need their platform CI.

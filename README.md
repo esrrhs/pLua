@@ -41,7 +41,7 @@ Similar to `gperftools`, **pLua** profiles CPU hotspots and memory allocations f
 
 ### Lua version support
 
-pLua targets **Lua 5.2 / 5.3 / 5.4** (uses `luaL_newlib` / `luaL_checkversion` / `luaL_requiref`). CI runs this matrix on Ubuntu, plus ASan/UBSan.
+pLua targets **Lua 5.2 / 5.3 / 5.4 / 5.5** (uses `luaL_newlib` / `luaL_checkversion` / `luaL_requiref`). CI runs the 5.2–5.4 matrix on Ubuntu, a separate Ubuntu job that builds Lua 5.5.1 from source, plus ASan/UBSan. Lua 5.5 delivers a `LUA_HOOKTAILCALL` event when call hooks are enabled; pLua treats it like a call boundary, and the tail-call precision test passes on 5.5.1.
 
 **Lua 5.1 and LuaJIT are not supported, and are formally wontfix.** The module loader, registry anchors, and integer APIs are 5.2+; LuaJIT’s debug hooks and traces are a different VM. There is no plan to add a 5.1/JIT backend.
 
@@ -198,6 +198,8 @@ p.stop_mem()
 ./hookso call $PID libplua.so lrealstopmem i=123456
 ```
 
+`lrealstopmem` stops memory sampling and, when it runs on the VM's owner thread, restores the original allocator and writes the memory profiles immediately, even if the target never allocates again. If it runs on another OS thread it only marks the stop as pending (it does not call into Lua from that thread); the owner VM thread then finalizes it at its next Lua hook or allocation. If the VM is completely idle and never executes Lua or allocates again, that pending stop is finalized by `stop_mem()` / `close()` / `lua_close`.
+
 ---
 
 ### 3. Multi `lua_State`
@@ -221,7 +223,7 @@ Each state keeps an independent session (CPU and/or mem). Stopping one state doe
 - Do **not** run another debugger / profiler / coverage tool that also calls `lua_sethook` on the same state at the same time — they will overwrite each other and produce wrong or missing samples (or break the other tool).
 - Stop pLua (`stop` / `stop_mem` / `close`) before attaching a different hook-based tool.
 
-**Coroutines.** Lua 5.2–5.4 may copy debug hooks to newly created threads, but that does **not** create a pLua session. Explicitly call `start` / `stop` inside every coroutine you want to profile. Enrolled coroutines are kept alive until stop/close or global `lua_close`.
+**Coroutines.** Lua 5.2–5.5 may copy debug hooks to newly created threads, but that does **not** create a pLua session. Explicitly call `start` / `stop` inside every coroutine you want to profile. Enrolled coroutines are kept alive until stop/close or global `lua_close`.
 
 - Unenrolled coroutines created **after** profiling starts inherit boundary hooks on supported Lua versions; their CPU ticks are excluded, including across repeated yield/resume.
 - **Pre-existing/unhooked coroutines and uninstrumented Lua states entered from C cannot be detected by the public API.** Time there may be charged to the enclosing Lua caller of `coroutine.resume` / the C bridge. Enroll them explicitly or exclude such workloads when interpreting the parent profile.
@@ -258,15 +260,22 @@ p.dump({ rotate = true })
 
 On start failure, `start` / `start_mem` return `-1` plus an error string as the second result (e.g. already running, missing path, wrong OS thread). Exported C helpers `lrealdump` / `lrealrotate` are the hookso equivalents.
 
+**Write failures.** `dump`, `dump({ rotate = true })`, `stop` and `stop_mem` write to a temporary `*.plua-tmp` file and replace the destination only when the write is complete. If the write fails they return `-1` plus an error string, print `pLua ... failed (write error)` on stderr, keep the in-memory samples, and (for rotate) do not advance the rotate index, so you can fix the path and retry with `dump()`. Writes go through this temp-and-rename path, so a failed rewrite does not truncate an earlier snapshot. If both CPU and memory are rotated and only one write fails, the successful one is still finalized. The exported `lrealdump` / `lrealrotate` / `lrealstop` return `-1` on failure.
+
+Successful flushes are silent by default. Set `PLUA_VERBOSE=1` to print `pLua flush ok N` again.
+
 `set_config` / `get_config` also accept:
 
 ```lua
 p.set_config({
   ignore_names = { "function 'pcall'", "function 'xpcall'" }, -- replaces the default list
   thread_check = true,   -- default; set false to disable the owner-thread check
-  cpu_backend = "timer"  -- alias of "sigprof"; Windows default is the process-CPU timer
+  cpu_backend = "timer", -- alias of "sigprof"; Windows default is the process-CPU timer
+  boundary_snapshots = true -- default; false disables call/return snapshots (see below)
 })
 ```
+
+`ignore_names = {}` explicitly clears the default ignore list (nothing is ignored). Leaving `ignore_names` unset keeps the defaults.
 
 The ignore list is applied at the next `start` / `start_mem` (close or a fresh session first if you change it mid-process). Matching is on the function label (`function 'pcall'`), not the line suffix.
 
@@ -297,6 +306,10 @@ Environment variables (read once at first use of start / config APIs):
 | `PLUA_MEM_RATE` | Memory sampling period (bytes) | `524288` |
 | `PLUA_CPU_BACKEND` | `sigprof` / `timer` or `count` / `maskcount` | `sigprof` on POSIX, `timer` on Windows |
 | `PLUA_THREAD_CHECK` | `0` / `off` / `false` disables the owner-thread check | enabled |
+| `PLUA_BOUNDARY_SNAPSHOTS` | `0` / `off` / `false` disables call/return boundary snapshots | enabled |
+| `PLUA_VERBOSE` | any value other than `0` / `off` / `false` prints `pLua flush ok N` | quiet |
+
+**Boundary snapshot opt-out.** The SIGPROF / Windows-timer backend installs Lua `call`/`return` hooks so CPU ticks spent inside C can be charged to the surrounding Lua frame. Those hooks walk the debug stack on every Lua call and return, which is expensive for call-heavy code (tens of times slower in `test/OVERHEAD.md`). Set `boundary_snapshots = false` (or `PLUA_BOUNDARY_SNAPSHOTS=0`) to skip them: the tick timer still samples, but time inside C is attributed to the stack seen at the next count hook / Lua boundary instead of the pre-C snapshot. The default keeps the accurate behavior. This is a process-wide setting.
 
 ---
 
@@ -310,7 +323,9 @@ All integers in the existing little-endian format are 32-bit. v2 starts with six
 | `2` | memory `*_ALLOC_SIZE` | `1` allocator | `mem_rate` (bytes) | `1` |
 | `3` | memory `*_USAGE` | `1` allocator | `mem_rate` (bytes) | `1` |
 
-Legacy v1 is magic + version `1` only; v0 has no header. The payload is unchanged: records contain count/weight, depth and 64 root-first frame IDs; the trailing string table contains `(name bytes, byte length, ID)` entries followed by entry count. Frame names include a ` at source:currentline` suffix for line-level attribution. Empty profiles have a valid trailing table. SIGPROF / Windows-timer weights count delivered ticks, count weights count hook samples, and memory weights are sampled allocation *counts* (estimated bytes ≈ count × `mem_rate`, Poisson sampling). `tools/plua` reads v0/v1/v2, rejects unknown versions and malformed/truncated records. Old converters must be updated to read v2.
+The CPU backend field records the backend that actually collected the samples. It is fixed when sampling starts, so a mid-run `dump()`, `stop()`, sample-limit auto-stop and process exit (`lua_close`) all write the same value; `tools/plua -proto` therefore keeps `cpu/nanoseconds` for SIGPROF / timer profiles after stop.
+
+Legacy v1 is magic + version `1` only; v0 has no header. The payload is unchanged: records contain count/weight, depth and 64 root-first frame IDs (stacks deeper than 64 Lua frames keep the leaf and drop the most distant ancestors); the trailing string table contains `(name bytes, byte length, ID)` entries followed by entry count. Frame names include a ` at source:currentline` suffix for line-level attribution. Empty profiles have a valid trailing table. SIGPROF / Windows-timer weights count delivered ticks, count weights count hook samples, and memory weights are sampled allocation *counts* (estimated bytes ≈ count × `mem_rate`, Poisson sampling). `tools/plua` reads v0/v1/v2, rejects unknown versions and malformed/truncated records. Old converters must be updated to read v2.
 
 ---
 
